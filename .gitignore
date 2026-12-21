@@ -46,3 +46,8 @@ testing/
 build/
 App/Generated/
 docs/showcase/out/
+
+# egui_kittest leaves these beside a snapshot that changed; only the .png itself is the record
+apps/firstcut/tests/snapshots/*.diff.png
+apps/firstcut/tests/snapshots/*.new.png
+apps/firstcut/tests/snapshots/*.old.png
