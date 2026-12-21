@@ -5,6 +5,12 @@
 //! `--smoke` flag creates the window, paints a few frames and exits 0 — that is
 //! the cross-OS proof the CI matrix runs (docs/v2-plan.md §6, M0/M1).
 
+// A Windows release build is a window, not a console program: without this, every launch from
+// Explorer opens an empty console beside the app. Debug builds keep the console for the logs;
+// a parent that pipes stdio (CI's smoke run) still gets them, because Windows passes piped
+// handles to a GUI-subsystem process too.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
