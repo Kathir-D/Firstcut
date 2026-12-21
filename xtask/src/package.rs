@@ -208,19 +208,20 @@ fn package_windows(binary: &Path, out: &Path, base: &str) -> Result<Vec<PathBuf>
     copy(Path::new("LICENSE"), &dir.join("LICENSE.txt"))?;
     copy(Path::new("README.md"), &dir.join("README.md"))?;
 
-    let zip = out.join(format!("{base}.zip"));
-    let _ = std::fs::remove_file(&zip);
-    // Windows ships bsdtar; `-a` picks zip from the extension.
-    run_cmd("tar", &["-a", "-c", "-f", zip.to_str().unwrap_or(""), "-C", dir.to_str().unwrap_or(""), "."], None)?;
-
     // Optional Authenticode: the certificate stays out of the repo, in the release
     // environment. Without it the zip is simply unsigned, which Windows warns about once.
+    // Signing comes before the zip, or the zip carries the unsigned exe.
     if let (Ok(tool), Ok(cert)) = (std::env::var("FIRSTCUT_SIGNTOOL"), std::env::var("FIRSTCUT_SIGN_CERT")) {
         let exe = dir.join(format!("{BINARY}.exe"));
         if let Err(error) = run_cmd(&tool, &["sign", "/fd", "SHA256", "/f", &cert, exe.to_str().unwrap_or("")], None) {
             eprintln!("package: Authenticode signing skipped ({error})");
         }
     }
+
+    let zip = out.join(format!("{base}.zip"));
+    let _ = std::fs::remove_file(&zip);
+    // Windows ships bsdtar; `-a` picks zip from the extension.
+    run_cmd("tar", &["-a", "-c", "-f", zip.to_str().unwrap_or(""), "-C", dir.to_str().unwrap_or(""), "."], None)?;
     Ok(vec![zip])
 }
 
