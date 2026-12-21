@@ -207,6 +207,37 @@ pub struct MetadataJson {
     pub write_sidecars_for_jpegs: bool,
 }
 
+impl ColorLabelJson {
+    pub fn label(self) -> firstcut_types::ColorLabel {
+        match self {
+            ColorLabelJson::Red => firstcut_types::ColorLabel::Red,
+            ColorLabelJson::Yellow => firstcut_types::ColorLabel::Yellow,
+            ColorLabelJson::Green => firstcut_types::ColorLabel::Green,
+            ColorLabelJson::Blue => firstcut_types::ColorLabel::Blue,
+            ColorLabelJson::Purple => firstcut_types::ColorLabel::Purple,
+        }
+    }
+}
+
+impl MetadataJson {
+    /// The sidecar switches as the session takes them.
+    pub fn session_xmp(&self) -> crate::session::XmpSettings {
+        crate::session::XmpSettings { write_sidecars: self.write_xmp, sidecars_for_non_raw: self.write_sidecars_for_jpegs }
+    }
+
+    /// How a keep is spelled in XMP (v1 `applyMetadataSettings`): a star count, clamped to the
+    /// 1…5 the format can carry, or a colour label in place of the number. The import threshold
+    /// stays the mapping's own, so reading keeps back never depends on this choice.
+    pub fn xmp_mapping(&self) -> firstcut_xmp::xmp::XmpMapping {
+        let mut mapping = firstcut_xmp::xmp::XmpMapping::default();
+        match self.keep_mapping {
+            KeepMappingJson::Rating { stars } => mapping.keep_rating = i64::from(stars.clamp(1, 5)),
+            KeepMappingJson::ColorLabelVariant { label } => mapping.keep_label = Some(label.label()),
+        }
+        mapping
+    }
+}
+
 fn default_keep_mapping() -> KeepMappingJson {
     KeepMappingJson::Rating { stars: 1 }
 }
@@ -618,10 +649,9 @@ impl AppSettingsJson {
         self.general.confirm_permanent_delete = general.confirm_permanent_delete;
     }
 
-    /// The sidecar switches as the session takes them. (v1's `XMPWriteMode`, `KeepMapping`,
-    /// and `writeRatingsIntoDng` reach the writer through later plumbing.)
+    /// The sidecar switches as the session takes them.
     pub fn session_xmp(&self) -> crate::session::XmpSettings {
-        crate::session::XmpSettings { write_sidecars: self.metadata.write_xmp, sidecars_for_non_raw: self.metadata.write_sidecars_for_jpegs }
+        self.metadata.session_xmp()
     }
 }
 

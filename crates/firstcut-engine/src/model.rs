@@ -6,7 +6,7 @@
 //! not in this port. The UI never mutates engine state directly: it dispatches registry
 //! commands (§4.3), which are the only callers of [`Model`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -314,9 +314,7 @@ impl Model {
         let general = store.general();
         self.settings = general;
         self.settings_store = Some(store);
-        if let Some(session) = self.session.as_ref() {
-            session.set_keep_stars(self.settings.keep_stars);
-        }
+        self.apply_session_settings();
     }
 
     // ---- state the surfaces read -----------------------------------------------------------
@@ -724,12 +722,11 @@ impl Model {
     /// `open_folder` with the sessions directory chosen (tests, `bench --folder`).
     pub fn open_folder_in(&mut self, folder: &Path, sessions_dir: &Path) -> Result<(), String> {
         let listener = SessionForwarder { errors: self.pending_errors.clone(), batches: self.pending_batches.clone() };
-        let session = Session::open_in(folder, sessions_dir, Arc::new(listener)).map_err(|err| {
+        let session = Session::open_with(folder, sessions_dir, Arc::new(listener), &self.session_settings()).map_err(|err| {
             self.last_error = Some(err.to_string());
             self.phase = Phase::Welcome;
             err.to_string()
         })?;
-        self.settings.keep_stars = clamp_keep_stars(session.keep_stars());
         self.folder = Some(folder.to_path_buf());
         self.folder_name = folder.file_name().map_or_else(|| folder.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
         self.sessions_dir = Some(sessions_dir.to_path_buf());
@@ -794,8 +791,34 @@ impl Model {
         Arc::new(SessionForwarder { errors: Arc::clone(&self.pending_errors), batches: Arc::clone(&self.pending_batches) })
     }
 
+    /// What the app's settings say the open session must do. The scan thread opens with these,
+    /// and every settings change re-applies them, so the settings file stays the one record.
+    pub fn session_settings(&self) -> crate::session::SessionSettings {
+        let metadata = self.metadata_settings();
+        crate::session::SessionSettings {
+            rating_mode: Some(self.settings.rating_mode),
+            keep_stars: self.settings.keep_stars,
+            xmp: metadata.session_xmp(),
+            mapping: metadata.xmp_mapping(),
+        }
+    }
+
+    /// Re-applies [`Model::session_settings`] to the open session. A failure is shown, never
+    /// silent: it means a sidecar could not be queued.
+    fn apply_session_settings(&mut self) {
+        let settings = self.session_settings();
+        if let Some(session) = self.session.as_ref()
+            && let Err(err) = session.apply_settings(&settings)
+        {
+            self.last_error = Some(err.to_string());
+        }
+    }
+
     /// Seeds the model from a session (the split point `bench` also uses: scan → model).
     pub fn load_session(&mut self, session: Session) {
+        // A session opened before the settings changed (or by a caller with none) is brought in
+        // line first; with the same settings this writes nothing.
+        let applied = session.apply_settings(&self.session_settings());
         let snapshot = session.snapshot();
         self.photo_index = snapshot.photos.iter().enumerate().map(|(position, meta)| (meta.id, position)).collect();
         self.photos =
@@ -816,8 +839,14 @@ impl Model {
         self.session = Some(session);
         self.phase = Phase::Culling;
         self.finish = crate::finish::FinishStage::Hidden;
-        self.last_error = None;
+        self.last_error = applied.err().map(|err| err.to_string());
         self.catalog_revision = self.catalog_revision.saturating_add(1);
+        // The batch on screen has been seen (v1 marked it on open): it is frozen against a
+        // re-batch from here on, and the database knows where the user is.
+        self.mark_current_batch_visited();
+        if let Some(batch) = self.current_batch().cloned() {
+            self.push_cursor(&batch);
+        }
         // Thumbnails decoded against the placeholder catalog still count; hand their signatures
         // to the session now that one exists.
         if !self.pending_signatures.is_empty()
@@ -869,7 +898,8 @@ impl Model {
         self.current_batch_index = self.current_batch_index.min(self.batches.len().saturating_sub(1));
         self.current_photo_index = self.current_photo_index.min(self.current_batch().map_or(0, BatchVm::count).saturating_sub(1));
         self.catalog_revision = self.catalog_revision.saturating_add(1);
-        self.last_error = None;
+        // `last_error` is left alone: a file landing in the folder does not answer an alert the
+        // user has not read yet.
         self.drain_session_messages();
     }
 
@@ -1051,6 +1081,8 @@ impl Model {
     /// consistent, and the visible tier is derived at read time (todo.md §6).
     pub fn set_rating_mode(&mut self, mode: RatingMode) {
         self.settings.rating_mode = mode;
+        // Finish plans, split-folder names and the XMP spelling follow the session's mode.
+        self.apply_session_settings();
         self.persist_settings();
     }
 
@@ -1092,8 +1124,8 @@ impl Model {
 
     pub fn set_metadata_settings(&mut self, metadata: crate::settings::MetadataJson) {
         if let Some(session) = self.session.as_ref() {
-            let xmp = crate::session::XmpSettings { write_sidecars: metadata.write_xmp, sidecars_for_non_raw: metadata.write_sidecars_for_jpegs };
-            if let Err(err) = session.set_xmp_settings(xmp) {
+            session.set_xmp_mapping(metadata.xmp_mapping());
+            if let Err(err) = session.set_xmp_settings(metadata.session_xmp()) {
                 self.last_error = Some(err.to_string());
             }
         }
@@ -1121,9 +1153,7 @@ impl Model {
         if auto_advance_changed {
             self.auto_advance_override = None;
         }
-        if let Some(session) = self.session.as_ref() {
-            session.set_keep_stars(self.settings.keep_stars);
-        }
+        self.apply_session_settings();
         self.persist_settings();
     }
 
@@ -1308,17 +1338,16 @@ impl Model {
             // them with an empty list must not blank them out.
             return;
         }
+        // The photo on screen, read against the batches it was found in. Reading it after the
+        // swap looked the old indexes up in the new batches, so a merge in front of the user
+        // moved the cursor, and the next rating landed on a photo they were not looking at.
+        let staying = self.current_photo_id();
         // The latest re-batch is authoritative; visited is per-batch and a batch the user was in
         // is frozen (only unvisited ones can differ).
-        self.batches = latest
-            .iter()
-            .map(|batch| {
-                let visited = self.batches.iter().find(|old| old.id == batch.id).is_some_and(|old| old.visited);
-                BatchVm::of(batch, visited)
-            })
-            .collect();
+        let visited: HashSet<BatchId> = self.batches.iter().filter(|old| old.visited).map(|old| old.id).collect();
+        self.batches = latest.iter().map(|batch| BatchVm::of(batch, visited.contains(&batch.id))).collect();
         // The current photo may have moved batch; follow it by id, or reset to the first photo.
-        match self.current_photo_id() {
+        match staying {
             Some(photo) => {
                 let position = self.batches.iter().position(|batch| batch.photo_ids.contains(&photo));
                 self.current_batch_index = position.unwrap_or(0);
@@ -1333,6 +1362,10 @@ impl Model {
             }
         }
         self.current_batch_index = self.current_batch_index.min(self.batches.len().saturating_sub(1));
+        // The batch under the cursor may have a new id; the database's cursor follows it.
+        if let Some(batch) = self.current_batch().cloned() {
+            self.push_cursor(&batch);
+        }
     }
 
     pub fn session_root(&self) -> Option<&Session> {
@@ -1648,6 +1681,118 @@ mod tests {
         assert_eq!(reopened.recents().len(), 1);
         reopened.open_folder_in(&reopened.recents()[0].folder.clone(), sessions.path()).unwrap();
         assert_eq!(reopened.current_photo_id(), Some(cursor), "the cursor comes back with the shoot");
+    }
+
+    fn shoot_of(count: u32) -> tempfile::TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        for index in 1..=count {
+            std::fs::write(folder.path().join(format!("IMG_{index:04}.CR3")), synthetic(index)).unwrap();
+        }
+        folder
+    }
+
+    /// The saved settings are the record (v1 `AppModel.open`): a shoot opened after a restart
+    /// must use them, or Finish keeps 4-star photos for a user who chose "only 5 stars".
+    #[test]
+    fn saved_settings_reach_a_shoot_opened_after_them() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(2);
+        let file = sessions.path().join("settings.json");
+        let mut first = Model::new();
+        first.attach_settings_store(crate::settings::SettingsStore::at(&file));
+        first.set_keep_stars(5);
+        first.set_rating_mode(RatingMode::KeepNotKeep);
+        first.set_metadata_settings(crate::settings::MetadataJson {
+            write_xmp: false,
+            keep_mapping: crate::settings::KeepMappingJson::ColorLabelVariant { label: crate::settings::ColorLabelJson::Green },
+            ..Default::default()
+        });
+
+        let mut model = Model::new();
+        model.attach_settings_store(crate::settings::SettingsStore::at(&file));
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        assert_eq!(model.settings().keep_stars, 5, "opening a shoot must not reset the user's threshold");
+        let session = model.session_root().unwrap();
+        assert_eq!(session.keep_stars(), 5);
+        assert_eq!(session.rating_mode(), RatingMode::KeepNotKeep);
+
+        model.set_keep();
+        model.close_session();
+        let sidecars = || std::fs::read_dir(folder.path()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "xmp")).count();
+        assert_eq!(sidecars(), 0, "sidecars are off, so none may appear beside the photos");
+
+        model.set_metadata_settings(crate::settings::MetadataJson { write_xmp: true, ..model.metadata_settings() });
+        model.close_session();
+        assert_eq!(sidecars(), 1, "turning sidecars on writes the rating that was skipped");
+        let text = std::fs::read_dir(folder.path())
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().extension().is_some_and(|x| x == "xmp"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .unwrap();
+        assert!(text.contains("Green"), "the keep is written as the colour the user chose: {text}");
+    }
+
+    /// Finish plans with the session's mode, so a switch in the app has to reach it.
+    #[test]
+    fn switching_the_rating_mode_reaches_the_open_session() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(2);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.set_rating_mode(RatingMode::KeepNotKeep);
+        assert_eq!(model.session_root().unwrap().rating_mode(), RatingMode::KeepNotKeep);
+        model.set_general_settings(GeneralSettings { rating_mode: RatingMode::Stars, ..model.settings().clone() });
+        assert_eq!(model.session_root().unwrap().rating_mode(), RatingMode::Stars);
+    }
+
+    /// A background re-batch can merge batches in front of the user. The cursor must stay on its
+    /// photograph: one that jumps puts the next rating on a photo the user is not looking at.
+    #[test]
+    fn a_background_re_batch_never_moves_the_cursor_off_its_photo() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(6);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        let ids: Vec<PhotoId> = model.photos().iter().map(|photo| photo.meta.id).collect();
+        let batch = |index: u32, photos: &[PhotoId]| Batch { id: batch_id(photos[0]), index, photo_ids: photos.to_vec(), provisional: true };
+        let install = |model: &mut Model, batches: Vec<Batch>| {
+            model.pending_batches.lock().unwrap().push(batches);
+            model.drain_session_messages();
+        };
+        install(&mut model, vec![batch(0, &ids[0..2]), batch(1, &ids[2..4]), batch(2, &ids[4..6])]);
+        model.jump_batch(true);
+        model.jump_batch(true);
+        model.go_to_photo(1);
+        assert_eq!(model.current_photo_id(), Some(ids[5]));
+
+        install(&mut model, vec![batch(0, &ids[0..4]), batch(1, &ids[4..6])]);
+        assert_eq!(model.current_photo_id(), Some(ids[5]), "the batches in front merged; the photo on screen did not change");
+    }
+
+    /// A file that lands in the folder is not the user's answer to an error on screen.
+    #[test]
+    fn a_rescan_does_not_dismiss_an_error_the_user_has_not_seen() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(2);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.pending_errors.lock().unwrap().push("the card is full".to_string());
+        model.drain_session_messages();
+        std::fs::write(folder.path().join("IMG_0003.CR3"), synthetic(3)).unwrap();
+        model.rescan_folder().unwrap();
+        assert_eq!(model.last_error(), Some("the card is full"));
+    }
+
+    /// The first batch is seen the moment it is on screen (v1 marked it on open), so a later
+    /// signature cannot re-cut it under the user.
+    #[test]
+    fn the_batch_on_screen_is_visited_as_soon_as_the_shoot_opens() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(3);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        assert!(model.current_batch().unwrap().visited);
     }
 
     #[test]

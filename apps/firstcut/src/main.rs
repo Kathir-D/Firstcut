@@ -236,13 +236,16 @@ impl Shell {
             return;
         }
         let listener = self.model.session_listener();
+        let settings = self.model.session_settings();
         let sessions = self.sessions_dir.clone();
         let (sender, receiver) = mpsc::channel();
         let label = folder.display().to_string();
         let spawned = std::thread::Builder::new().name("firstcut-open".to_string()).spawn(move || {
             let result = match sessions {
-                Some(dir) => Session::open_in(&folder, &dir, listener),
-                None => Session::open(&folder, listener),
+                Some(dir) => Session::open_with(&folder, &dir, listener, &settings),
+                None => firstcut_catalog::sessions_dir()
+                    .map_err(firstcut_engine::session::SessionError::from)
+                    .and_then(|dir| Session::open_with(&folder, &dir, listener, &settings)),
             };
             let _ = sender.send(result.map_err(|err| err.to_string()));
         });

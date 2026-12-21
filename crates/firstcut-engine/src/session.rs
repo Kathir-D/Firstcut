@@ -185,6 +185,24 @@ impl Default for XmpSettings {
     }
 }
 
+/// What the app's settings say about a session, applied before the session does any work. The
+/// settings file is the record (v1 `AppModel.open`), so these must be in place before the open
+/// re-queues a sidecar: "write sidecars off" has to hold from the first write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSettings {
+    /// `None` keeps the mode the session's database has (tools that have no settings file).
+    pub rating_mode: Option<RatingMode>,
+    pub keep_stars: u8,
+    pub xmp: XmpSettings,
+    pub mapping: XmpMapping,
+}
+
+impl Default for SessionSettings {
+    fn default() -> SessionSettings {
+        SessionSettings { rating_mode: None, keep_stars: firstcut_types::KEEP_STARS, xmp: XmpSettings::default(), mapping: XmpMapping::default() }
+    }
+}
+
 /// The state behind the `Mutex`. Split out so the lock is held for one operation at a time and the
 /// public methods stay readable.
 struct State {
@@ -242,8 +260,13 @@ impl Session {
     /// `store::sessions_dir()`. Tests pass a temporary directory so they never touch the user's
     /// real sessions.
     pub fn open_in(folder: &Path, sessions_dir: &Path, listener: Arc<dyn SessionListener>) -> Result<Session> {
+        Session::open_with(folder, sessions_dir, listener, &SessionSettings::default())
+    }
+
+    /// [`Session::open_in`] with the app's settings in force from the first write.
+    pub fn open_with(folder: &Path, sessions_dir: &Path, listener: Arc<dyn SessionListener>, settings: &SessionSettings) -> Result<Session> {
         let scan = scan_folder(folder).map_err(ScanErrorLike::from)?;
-        Session::from_scan(scan, folder, sessions_dir, listener)
+        Session::from_scan_with(scan, folder, sessions_dir, listener, settings)
     }
 
     /// [`Session::open_in`] against the user's real sessions directory.
@@ -262,7 +285,23 @@ impl Session {
     /// re-open does), the one-shot sidecar import a first open does, and `rebatch` (order, batch,
     /// the batch rows).
     pub fn from_scan(scan: ScanResult, folder: &Path, sessions_dir: &Path, listener: Arc<dyn SessionListener>) -> Result<Session> {
+        Session::from_scan_with(scan, folder, sessions_dir, listener, &SessionSettings::default())
+    }
+
+    /// [`Session::from_scan`] with the app's settings in force from the first write.
+    pub fn from_scan_with(
+        scan: ScanResult,
+        folder: &Path,
+        sessions_dir: &Path,
+        listener: Arc<dyn SessionListener>,
+        settings: &SessionSettings,
+    ) -> Result<Session> {
         let db = Db::open_in(sessions_dir, folder)?;
+        if let Some(mode) = settings.rating_mode
+            && db.rating_mode()? != mode
+        {
+            db.set_rating_mode(mode)?;
+        }
         if let MatchKind::Moved { from } = db.matched() {
             listener.session_moved(from.display().to_string());
         }
@@ -270,7 +309,7 @@ impl Session {
         let writer = Arc::new(XmpWriter::new(Arc::new(ListenerSink(Arc::clone(&listener)))));
         let mut state = State {
             rating_mode: db.rating_mode()?,
-            keep_stars: firstcut_types::KEEP_STARS,
+            keep_stars: firstcut_types::clamp_keep_stars(settings.keep_stars),
             db,
             photos: HashMap::new(),
             order: Vec::new(),
@@ -278,8 +317,8 @@ impl Session {
             sigs: HashMap::new(),
             skipped: scan.skipped,
             change_seq: 0,
-            mapping: XmpMapping::default(),
-            xmp: XmpSettings::default(),
+            mapping: settings.mapping.clone(),
+            xmp: settings.xmp.clone(),
         };
         // `reconcile` rather than `ingest`: a file renamed in Finder while the app was closed must
         // keep its rating, exactly as one renamed while it is open does. (For a new database there
@@ -368,6 +407,19 @@ impl Session {
         }
     }
 
+    /// Brings an open session in line with the app's settings. Only what differs is changed, so
+    /// calling it with the settings the session already has writes nothing.
+    pub fn apply_settings(&self, settings: &SessionSettings) -> Result<()> {
+        self.set_keep_stars(settings.keep_stars);
+        if let Some(mode) = settings.rating_mode
+            && self.rating_mode() != mode
+        {
+            self.set_rating_mode(mode)?;
+        }
+        self.set_xmp_mapping(settings.mapping.clone());
+        self.set_xmp_settings(settings.xmp.clone())
+    }
+
     /// Whether sidecars are written at all, and for which kinds of file. Ratings already in the
     /// database are re-queued, so turning sidecars on writes the ones that were skipped.
     pub fn set_xmp_settings(&self, settings: XmpSettings) -> Result<()> {
@@ -388,15 +440,18 @@ impl Session {
     /// flag is cleared when a write is *queued*, so a skipped one has to be rebuilt from the
     /// ratings themselves rather than from the queue.
     fn write_all_sidecars(&self) -> Result<()> {
-        let (ratings, mode, mapping) = {
+        let (ratings, mode, mapping, keep_stars) = {
             let state = self.state();
-            (records::ratings(&state.db)?, state.rating_mode, state.mapping.clone())
+            (records::ratings(&state.db)?, state.rating_mode, state.mapping.clone(), state.keep_stars)
         };
         for (id, rating) in ratings {
             if rating.is_neutral() {
                 continue;
             }
-            self.queue_sidecar(PhotoId(id), &mapping.values_for(rating, mode));
+            // The rating as displayed, exactly as `record_rating` writes it: the raw value would
+            // write a keep made in keep mode as 0 stars in stars mode.
+            let shown = firstcut_types::display_rating_at(&rating, mode, keep_stars);
+            self.queue_sidecar(PhotoId(id), &mapping.values_for(shown, mode));
         }
         Ok(())
     }
