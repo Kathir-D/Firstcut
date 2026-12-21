@@ -94,6 +94,9 @@ pub struct CullScreen {
     /// The File → Open Folder… dialog and its typed path. The app owns opening, so the dialog
     /// only leaves a request behind (`take_open_request`).
     open_dialog: bool,
+    /// The path field has been given focus since the dialog opened: ⌘O then typing must work
+    /// without a click, and the focus is asked for once so a click elsewhere is not undone.
+    open_dialog_focused: bool,
     open_path: String,
     open_request: Option<PathBuf>,
     /// Set by the dialog's Browse… button: the app owns the native picker (and the macOS
@@ -147,6 +150,7 @@ impl CullScreen {
             af_overlay: None,
             clipping_overlay: false,
             open_dialog: false,
+            open_dialog_focused: false,
             open_path: String::new(),
             open_request: None,
             browse_request: false,
@@ -517,6 +521,7 @@ impl CullScreen {
     /// request is handed back asynchronously so a big shoot never blocks a paint.
     fn open_folder_window(&mut self, ctx: &egui::Context) {
         if !self.open_dialog {
+            self.open_dialog_focused = false;
             return;
         }
         let mut open = true;
@@ -528,6 +533,10 @@ impl CullScreen {
             window.label(RichText::new("Shoot folder").small().weak());
             let edit = window.add(egui::TextEdit::singleline(&mut self.open_path).hint_text("Folder path"));
             edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Folder path"));
+            if !self.open_dialog_focused {
+                edit.request_focus();
+                self.open_dialog_focused = true;
+            }
             if edit.lost_focus() && window.input(|input| input.key_pressed(Key::Enter)) {
                 submit = true;
             }

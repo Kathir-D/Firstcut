@@ -196,6 +196,12 @@ fn the_open_folder_dialog_takes_a_path() {
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::O);
     harness.run();
     harness.snapshot("open-folder-dialog");
+    // The field has focus: ⌘O, type, Return opens, with no click in between.
+    harness.event(egui::Event::Text("/Volumes/CARD/DCIM".to_string()));
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(screen.borrow_mut().take_open_request(), Some(std::path::PathBuf::from("/Volumes/CARD/DCIM")), "typing reached the field");
 }
 
 /// The Welcome screen lists the shoots the sessions directory already knows and leaves an open
