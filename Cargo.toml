@@ -45,6 +45,9 @@ file-id = "0.2"
 # The Windows Recycle Bin. The shell hand-off needs `unsafe` FFI, which §4.5 forbids in our
 # crates; this crate wraps it behind a safe API and is used on Windows only.
 trash = { version = "5", default-features = false, features = ["coinit_apartmentthreaded"] }
+# Physical RAM, for the decode cache's budget: a safe API over sysctl, GlobalMemoryStatusEx and
+# /proc/meminfo. Only the memory part is built.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 # decode fast path (§4.2): embedded JPEG
 zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86", "neon"] }

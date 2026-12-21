@@ -250,10 +250,7 @@ impl Shell {
         } else {
             0.4
         };
-        // The fraction is of physical RAM (v1 applied it to a measured amount); until a settings
-        // screen offers a byte count, apply it to the same four-gigabyte baseline the pipeline's
-        // default uses.
-        let total_budget = (4.0 * 1024.0 * 1024.0 * 1024.0 * fraction / 0.4) as usize;
+        let total_budget = cache_budget(physical_memory(), fraction);
         let threads = if performance.decode_threads == 0 {
             // One worker per available core, capped at eight: the measured 20 Hz ceiling is
             // decode-bound, and six/eight workers beat four by 30–45% at every fitted target
@@ -662,6 +659,26 @@ impl Shell {
 }
 
 // ---- decoding -----------------------------------------------------------------------------
+
+/// The decode cache's byte budget: `fraction` of physical RAM, as v1 measured it. Without a
+/// reading it falls back to the old fixed baseline (4 GB at the default 40%). A floor of 512 MB
+/// keeps a tiny fraction from starving the loupe of its own focus window.
+fn cache_budget(physical: Option<u64>, fraction: f64) -> usize {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let bytes = match physical {
+        Some(total) if total > 0 => total as f64 * fraction,
+        _ => 4.0 * GIB * fraction / 0.4,
+    };
+    let floor = 512.0 * 1024.0 * 1024.0;
+    usize::try_from(bytes.max(floor) as u64).unwrap_or(usize::MAX)
+}
+
+/// Physical RAM in bytes, read once at start.
+fn physical_memory() -> Option<u64> {
+    let mut system = sysinfo::System::new().ok()?;
+    system.refresh_memory();
+    Some(system.total_memory()).filter(|bytes| *bytes > 0)
+}
 
 /// How long the cursor must rest before an exact develop is queued. A held arrow key moves
 /// every ~33 ms; the develop takes every core for ~0.4 s, so starting one mid-scroll would
@@ -1075,6 +1092,18 @@ mod tests {
         }
         assert!(bank.frame(id).is_none(), "the synthetic photo has no pixels to show");
         assert!(bank.failures.contains_key(&id.0), "the display failure reached the loupe's map");
+    }
+
+    /// The budget is a share of the machine's RAM: an 8 GB laptop must not be asked for the
+    /// same 4 GB as a 64 GB workstation.
+    #[test]
+    fn the_cache_budget_is_a_share_of_physical_memory() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(cache_budget(Some(8 * GIB), 0.4) as u64, (8 * GIB) * 2 / 5);
+        assert_eq!(cache_budget(Some(64 * GIB), 0.25) as u64, 16 * GIB);
+        assert_eq!(cache_budget(None, 0.4) as u64, 4 * GIB, "no reading keeps the old baseline");
+        assert_eq!(cache_budget(Some(8 * GIB), 0.0001) as u64, GIB / 2, "the floor");
+        assert!(physical_memory().is_some_and(|bytes| bytes >= GIB), "this machine reports its RAM");
     }
 
     #[test]
