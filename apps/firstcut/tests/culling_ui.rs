@@ -535,3 +535,39 @@ fn a_card_with_two_rolls_asks_which_shoot_to_open() {
     harness.run();
     assert_eq!(screen.borrow_mut().take_open_request(), Some(first), "the chosen roll is the open request");
 }
+
+/// The filmstrip follows the cursor and draws only the cells it can show: after fifty steps
+/// through a sixty-frame burst the current frame's cell is on screen, and the first frame's
+/// cell (far off the left edge) is not drawn at all.
+#[test]
+fn the_filmstrip_follows_the_cursor_and_draws_only_visible_cells() {
+    let sessions = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("LongBurst");
+    std::fs::create_dir(&folder).unwrap();
+    for index in 1..=60u32 {
+        let bytes = firstcut_meta::meta::cr3::SyntheticCr3::r8().at("2026:08:27 19:54:00").subsec(&format!("{index:02}")).build();
+        std::fs::write(folder.join(format!("IMG_{index:04}.CR3")), bytes).unwrap();
+    }
+    let mut model = Model::new();
+    model.open_folder_in(&folder, sessions.path()).unwrap();
+    let bank = bank(&model, &[(160, 32, 32), (32, 96, 160)]);
+    let state = std::cell::RefCell::new(model);
+    let screen = std::cell::RefCell::new(CullScreen::new());
+    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+        let mut model = state.borrow_mut();
+        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank };
+        screen.borrow_mut().show(ui, &mut model, &images);
+    });
+    harness.run();
+    assert!(harness.query_by_label("filmstrip: IMG_0001.CR3").is_some(), "the first cell shows at the start");
+    for _ in 0..50 {
+        harness.key_press(egui::Key::ArrowRight);
+    }
+    harness.run();
+    let index = state.borrow().current_photo_index();
+    assert_eq!(index, 50, "fifty steps moved the cursor fifty frames");
+    let name = format!("filmstrip: IMG_{:04}.CR3", index + 1);
+    assert!(harness.query_by_label(&name).is_some(), "the current cell is on screen");
+    assert!(harness.query_by_label("filmstrip: IMG_0001.CR3").is_none(), "an off-screen cell is not drawn");
+}

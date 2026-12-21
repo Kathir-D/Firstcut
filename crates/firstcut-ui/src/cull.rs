@@ -18,7 +18,7 @@ use egui::{Color32, FontId, Image, Key, RichText, Sense, Stroke, TextureHandle, 
 use firstcut_engine::keymap::{KeyBinding, KeyChord, KeyName, Modifier};
 use firstcut_engine::model::{Model, Phase};
 use firstcut_engine::registry::{REGISTRY, dispatch};
-use firstcut_types::{Flag, Histogram, Rating, RatingMode, Tier};
+use firstcut_types::{Flag, Histogram, PhotoId, Rating, RatingMode, Tier};
 use serde_json::{Value as Json, json};
 
 use crate::FrameImages;
@@ -37,6 +37,10 @@ const ACCENT: Color32 = Color32::from_rgb(244, 200, 0);
 /// shown would still grow without bound on a long hold; this cap keeps the recently painted ones.
 const TEXTURE_BUDGET: usize = 768 * 1024 * 1024;
 const THUMB_WIDTH: f32 = 128.0;
+/// One filmstrip cell's width, the frame and its spacing.
+const STRIP_PITCH: f32 = THUMB_WIDTH + 4.0;
+/// The space between two batches on the filmstrip.
+const STRIP_BATCH_GAP: f32 = 16.0;
 /// Each filmstrip frame's image area; the file name and stars go underneath it.
 const THUMB_IMAGE_HEIGHT: f32 = 78.0;
 /// One grid cell's outer width; the image inside keeps a 3:2 box.
@@ -113,6 +117,9 @@ pub struct CullScreen {
     bundle_choices: Vec<PathBuf>,
     /// `install_fonts` is a `Context`-wide operation, so it runs on this screen's first frame.
     fonts_installed: bool,
+    /// The photo the filmstrip last scrolled to. When the cursor moves away from it, the strip
+    /// scrolls the new one into the middle.
+    strip_followed: Option<u64>,
 }
 
 impl Default for CullScreen {
@@ -148,6 +155,7 @@ impl CullScreen {
             finish_sheet: FinishSheet::default(),
             bundle_choices: Vec::new(),
             fonts_installed: false,
+            strip_followed: None,
         }
     }
 
@@ -1007,49 +1015,68 @@ impl CullScreen {
     // ---- filmstrip ------------------------------------------------------------------------
 
     fn filmstrip(&mut self, ui: &mut egui::Ui, model: &mut Model, images: &FrameImages<'_>) {
-        // Plain copies of what the buttons need, so the paint pass below touches nothing the
-        // dispatches then write: reads happen here, actions after the paint.
-        let mut thumbs: Vec<Thumb> = Vec::new();
-        for (batch_index, batch) in model.batches().iter().enumerate() {
-            for (photo_index, photo_id) in batch.photo_ids.iter().enumerate() {
-                let Some(photo) = model.photos().iter().find(|photo| photo.meta.id == *photo_id) else { continue };
-                thumbs.push(Thumb { id: photo_id.0, batch_index, photo_index, file_name: file_name_of(&photo.meta.rel_path), rating: photo.rating });
-            }
-        }
+        // Every cell's place comes from the batch sizes alone: no names, no lookups. Only the
+        // cells inside the scroll viewport are built and drawn, so a 920-photo shoot costs what
+        // the dozen visible frames cost, and the strip can follow the cursor.
         let current_id = model.current_photo_id().map(|id| id.0);
-
-        // Textures staged first: the paint pass never mutates the screen.
-        for thumb in &thumbs {
-            if let Some(pixels) = images.thumbs.get(&thumb.id) {
-                touch_texture(&mut self.texture_order, (thumb.id, pixels.size));
-                load_texture(&mut self.textures, ui.ctx(), thumb.id, pixels);
+        let mut cells: Vec<(usize, usize, PhotoId, f32)> = Vec::with_capacity(model.photos().len());
+        let mut x = 0.0f32;
+        let mut current_x = None;
+        for (batch_index, batch) in model.batches().iter().enumerate() {
+            if !cells.is_empty() && !batch.photo_ids.is_empty() {
+                x += STRIP_BATCH_GAP;
+            }
+            for (photo_index, photo_id) in batch.photo_ids.iter().enumerate() {
+                if Some(photo_id.0) == current_id {
+                    current_x = Some(x);
+                }
+                cells.push((batch_index, photo_index, *photo_id, x));
+                x += STRIP_PITCH;
             }
         }
-        let textures = &self.textures;
+        let total = x;
+        // The strip follows the cursor when it moves, and only then: between moves the user may
+        // scroll it by hand to look elsewhere.
+        let follow = current_id != self.strip_followed;
+        self.strip_followed = current_id;
 
-        let mut clicked: Vec<u64> = Vec::new();
+        let mut clicked: Option<(usize, usize)> = None;
         egui::Panel::bottom("filmstrip").exact_size(THUMB_IMAGE_HEIGHT + 46.0).frame(egui::Frame::new().fill(STRIP).inner_margin(6.0)).show(
             ui,
             |strip| {
-                egui::ScrollArea::horizontal().show(strip, |strip| {
-                    strip.horizontal(|row| {
-                        for (position, thumb) in thumbs.iter().enumerate() {
-                            if position > 0 && thumbs.get(position - 1).is_some_and(|previous| previous.batch_index != thumb.batch_index) {
-                                row.add_space(16.0);
-                            }
-                            if paint_thumb(row, thumb, images, textures, current_id) {
-                                clicked.push(thumb.id);
-                            }
+                let width = strip.available_width();
+                let mut area = egui::ScrollArea::horizontal().auto_shrink([false, false]);
+                if follow && let Some(at) = current_x {
+                    area = area.horizontal_scroll_offset((at + STRIP_PITCH / 2.0 - width / 2.0).clamp(0.0, (total - width).max(0.0)));
+                }
+                area.show_viewport(strip, |row, viewport| {
+                    let height = row.available_height();
+                    row.set_min_size(vec2(total, height));
+                    let origin = row.min_rect().min;
+                    let first = cells.partition_point(|cell| cell.3 + STRIP_PITCH < viewport.min.x);
+                    for &(batch_index, photo_index, id, left) in cells.iter().skip(first).take_while(|cell| cell.3 <= viewport.max.x) {
+                        let Some(photo) = model.photo(id) else { continue };
+                        let thumb = Thumb { id: id.0, batch_index, photo_index, file_name: file_name_of(&photo.meta.rel_path), rating: photo.rating };
+                        if let Some(pixels) = images.thumbs.get(&thumb.id) {
+                            touch_texture(&mut self.texture_order, (thumb.id, pixels.size));
+                            load_texture(&mut self.textures, row.ctx(), thumb.id, pixels);
                         }
-                    });
+                        let rect = egui::Rect::from_min_size(origin + vec2(left, 0.0), vec2(STRIP_PITCH, height));
+                        let textures = &self.textures;
+                        let pressed = row
+                            .scope_builder(egui::UiBuilder::new().max_rect(rect), |cell| paint_thumb(cell, &thumb, images, textures, current_id))
+                            .inner;
+                        if pressed {
+                            clicked = Some((batch_index, photo_index));
+                        }
+                    }
                 });
             },
         );
 
         // Clicks answered through the registry only.
-        for id in clicked {
-            let Some(thumb) = thumbs.iter().find(|thumb| thumb.id == id) else { continue };
-            select_photo(model, thumb.batch_index, thumb.photo_index);
+        if let Some((batch_index, photo_index)) = clicked {
+            select_photo(model, batch_index, photo_index);
         }
     }
 
