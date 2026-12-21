@@ -240,7 +240,8 @@ pub fn plan_finish(
 
     let mut kept_names: Vec<String> = Vec::new();
     let mut copy_bytes: u64 = 0;
-    let mut copy_destinations: Vec<PathBuf> = Vec::new();
+    // Each copy's destination and size: the free-space check asks each volume about its own.
+    let mut copy_destinations: Vec<(PathBuf, u64)> = Vec::new();
 
     for photo in photos {
         let rating = ratings.get(&photo.id).copied().unwrap_or_default();
@@ -275,8 +276,9 @@ pub fn plan_finish(
                     // A move to another volume is a copy as far as free space goes.
                     let copies = matches!(options.kept, KeptAction::CopyTo(_));
                     if copies || crosses_volume(folder, &destination) {
-                        copy_bytes += files.iter().map(|file| file.size).sum::<u64>();
-                        copy_destinations.push(destination.clone());
+                        let bytes = files.iter().map(|file| file.size).sum::<u64>();
+                        copy_bytes += bytes;
+                        copy_destinations.push((destination.clone(), bytes));
                     }
                     let kind = if copies { FileOpKind::Copy } else { FileOpKind::Move };
                     plan.ops.extend(destination_ops(kind, &photo.rel_path, &files, &destination));
@@ -289,8 +291,9 @@ pub fn plan_finish(
                         continue;
                     };
                     if crosses_volume(folder, &destination) {
-                        copy_bytes += files.iter().map(|file| file.size).sum::<u64>();
-                        copy_destinations.push(destination.clone());
+                        let bytes = files.iter().map(|file| file.size).sum::<u64>();
+                        copy_bytes += bytes;
+                        copy_destinations.push((destination.clone(), bytes));
                     }
                     plan.ops.extend(destination_ops(FileOpKind::Move, &photo.rel_path, &files, &destination));
                     kept_names.push(file_name(&destination.to_string_lossy()));
@@ -304,8 +307,9 @@ pub fn plan_finish(
                         continue;
                     };
                     if crosses_volume(folder, &destination) {
-                        copy_bytes += files.iter().map(|file| file.size).sum::<u64>();
-                        copy_destinations.push(destination.clone());
+                        let bytes = files.iter().map(|file| file.size).sum::<u64>();
+                        copy_bytes += bytes;
+                        copy_destinations.push((destination.clone(), bytes));
                     }
                     plan.ops.extend(destination_ops(FileOpKind::Move, &photo.rel_path, &files, &destination));
                     kept_names.push(file_name(&destination.to_string_lossy()));
@@ -328,6 +332,12 @@ pub fn plan_finish(
                     let destination = unique_destination(&root, &photo.rel_path, &files, &mut reserved);
                     if !root.exists() {
                         plan.warnings.push(format!("{} does not exist yet, it will be created", root.display()));
+                    }
+                    // An absolute not-kept folder can sit on another volume; that move copies.
+                    if crosses_volume(folder, &destination) {
+                        let bytes = files.iter().map(|file| file.size).sum::<u64>();
+                        copy_bytes += bytes;
+                        copy_destinations.push((destination.clone(), bytes));
                     }
                     plan.ops.extend(destination_ops(FileOpKind::Move, &photo.rel_path, &files, &destination));
                 }
@@ -373,7 +383,7 @@ pub fn plan_finish(
 
     plan.bytes_to_copy = copy_bytes;
     if copy_bytes > 0 {
-        check_free_space(&copy_destinations, copy_bytes, &mut plan.warnings);
+        check_free_space(&copy_destinations, &mut plan.warnings);
     }
     plan
 }
@@ -638,14 +648,25 @@ fn resolve(folder: &Path, path: &str) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { folder.join(path) }
 }
 
-/// Adds a warning when the copies would not fit. `sampled` is any path on the destination volume.
-fn check_free_space(sampled: &[PathBuf], bytes: u64, warnings: &mut Vec<String>) {
-    let Some(probe) = sampled.first() else { return };
-    let Some(available) = free_space(probe) else {
-        return;
-    };
-    if bytes > available {
-        warnings.push(format!("Not enough space at the destination: {} needed, {} available", human_bytes(bytes), human_bytes(available)));
+/// Adds a warning for each destination volume the copies would not fit on. A destination is
+/// usually a folder Finish has not created yet, so the question goes to its nearest existing
+/// ancestor: the OS cannot report the free space of a path that does not exist.
+fn check_free_space(copies: &[(PathBuf, u64)], warnings: &mut Vec<String>) {
+    // Volume → (a path on it that exists, bytes going there), in first-seen order.
+    let mut volumes: Vec<(Option<u64>, PathBuf, u64)> = Vec::new();
+    for (destination, bytes) in copies {
+        let Some(probe) = destination.ancestors().find(|ancestor| ancestor.exists()) else { continue };
+        let volume = volume_id(probe);
+        match volumes.iter_mut().find(|(known, _, _)| known.is_some() && *known == volume) {
+            Some((_, _, total)) => *total = total.saturating_add(*bytes),
+            None => volumes.push((volume, probe.to_path_buf(), *bytes)),
+        }
+    }
+    for (_, probe, bytes) in volumes {
+        let Some(available) = free_space(&probe) else { continue };
+        if bytes > available {
+            warnings.push(format!("Not enough space at the destination: {} needed, {} available", human_bytes(bytes), human_bytes(available)));
+        }
     }
 }
 
@@ -905,7 +926,30 @@ fn trash_into(source: &Path, trash: &Path) -> std::io::Result<PathBuf> {
 /// (`std` reports it as [`std::io::ErrorKind::CrossesDevices`]). Then the file is copied, the
 /// copy's size checked, and only then is the source removed. A failed copy removes its partial
 /// target and leaves the source where it was.
+///
+/// A move never replaces a file. `rename` does replace one without a word, so a check before
+/// it leaves a window in which a file that appears at the target (a sync client restoring
+/// one) is destroyed. The move first claims the name with a hard link, which the kernel refuses
+/// atomically when the name is taken, and then drops the source name. File systems without
+/// hard links (FAT and exFAT cards, some network shares) fall back to a checked `rename`.
 pub fn move_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(source, target) {
+        Ok(()) => {
+            if let Err(error) = std::fs::remove_file(source) {
+                // Both names are the same file: dropping the new one loses nothing, and the
+                // move is reported as not done, which is the truth.
+                let _ = std::fs::remove_file(target);
+                return Err(error);
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => return copy_then_remove(source, target),
+        Err(_) => {}
+    }
+    if std::fs::symlink_metadata(target).is_ok() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the destination already exists"));
+    }
     match std::fs::rename(source, target) {
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => copy_then_remove(source, target),
         other => other,
@@ -932,13 +976,12 @@ fn copy_then_remove(source: &Path, target: &Path) -> std::io::Result<()> {
 ///   bytes are in the page cache, and `copy_then_remove` deletes the source immediately after. A
 ///   power loss in between left a truncated target and no original at all.
 fn copy_verified(source: &Path, target: &Path) -> std::io::Result<()> {
-    if target.exists() {
-        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the destination already exists"));
-    }
     let expected = std::fs::metadata(source)?;
+    let mut input = std::fs::File::open(source)?;
+    // The claim. When it fails the target is someone else's file, so nothing below may remove
+    // it: only a target this call created is cleaned up.
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
     let copied = (|| {
-        let mut input = std::fs::File::open(source)?;
-        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
         let bytes = std::io::copy(&mut input, &mut out)?;
         if bytes != expected.len() {
             return Err(std::io::Error::other(format!("copied {bytes} of {} bytes", expected.len())));
@@ -1878,11 +1921,13 @@ mod tests {
         assert!(plan.ops.iter().all(|op| !op.to.as_deref().unwrap_or_default().contains("/tmp/kept")));
     }
 
-    /// A second file system for the cross-volume tests, when this machine has one.
+    /// A second file system for the cross-volume tests, when this machine has one:
+    /// `FIRSTCUT_OTHER_VOLUME` (a mounted RAM disk or card, say), else Linux's `/dev/shm`.
     #[cfg(unix)]
     fn other_volume() -> Option<tempfile::TempDir> {
         use std::os::unix::fs::MetadataExt;
-        let shm = Path::new("/dev/shm");
+        let named = std::env::var_os("FIRSTCUT_OTHER_VOLUME").map(PathBuf::from);
+        let shm = named.as_deref().unwrap_or(Path::new("/dev/shm"));
         let here = tempfile::tempdir().ok()?;
         let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
         if !shm.is_dir() || dev(shm) == dev(here.path()) {
@@ -1925,6 +1970,93 @@ mod tests {
         assert!(copy_then_remove(&source, &target).is_err());
         assert_eq!(std::fs::read(&source).unwrap(), b"mine");
         assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    }
+
+    /// `rename` replaces a file at the target without a word; a move must refuse instead, even
+    /// when nothing checked the target first.
+    #[test]
+    fn a_move_never_replaces_a_file_at_the_target() {
+        let here = tempfile::tempdir().unwrap();
+        let source = here.path().join("a.jpg");
+        let target = here.path().join("b.jpg");
+        std::fs::write(&source, b"mine").unwrap();
+        std::fs::write(&target, b"theirs").unwrap();
+        let error = move_file(&source, &target).expect_err("the name is taken");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&source).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+        // A free name moves, and the source name is gone.
+        let free = here.path().join("c.jpg");
+        move_file(&source, &free).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&free).unwrap(), b"mine");
+    }
+
+    /// A copy that finds its target taken must leave that file alone: the cleanup of a failed
+    /// copy is for a partial file this call made, never for someone else's.
+    #[test]
+    fn a_copy_that_loses_the_name_leaves_the_other_file_alone() {
+        let here = tempfile::tempdir().unwrap();
+        let source = here.path().join("a.jpg");
+        let target = here.path().join("b.jpg");
+        std::fs::write(&source, b"mine").unwrap();
+        std::fs::write(&target, b"theirs").unwrap();
+        assert!(copy_verified(&source, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    }
+
+    /// The kept folder usually does not exist when the plan is made. The free-space question
+    /// must go to a folder that does, or the warning can never appear.
+    #[test]
+    fn the_free_space_warning_reads_a_destination_that_does_not_exist_yet() {
+        let here = tempfile::tempdir().unwrap();
+        let destination = here.path().join("Kept").join("2026").join("IMG_0001.CR3");
+        let mut warnings = Vec::new();
+        check_free_space(&[(destination.clone(), u64::MAX / 4), (destination, u64::MAX / 4)], &mut warnings);
+        assert_eq!(warnings.len(), 1, "one volume, one warning: {warnings:?}");
+        assert!(warnings[0].starts_with("Not enough space"), "{warnings:?}");
+        let mut none = Vec::new();
+        check_free_space(&[(here.path().join("Kept").join("IMG_0002.CR3"), 1)], &mut none);
+        assert!(none.is_empty(), "one byte fits: {none:?}");
+    }
+
+    /// Inside one other volume. On a card's exFAT there are no hard links, so this is the
+    /// checked-`rename` path: it still moves, and still refuses a taken name.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_inside_another_volume_moves_and_never_replaces() {
+        let Some(other) = other_volume() else {
+            return;
+        };
+        let source = other.path().join("IMG_0001.CR3");
+        let taken = other.path().join("IMG_0002.CR3");
+        std::fs::write(&source, b"mine").unwrap();
+        std::fs::write(&taken, b"theirs").unwrap();
+        assert!(move_file(&source, &taken).is_err());
+        assert_eq!(std::fs::read(&taken).unwrap(), b"theirs");
+        let free = other.path().join("Not kept").join("IMG_0001.CR3");
+        std::fs::create_dir_all(free.parent().unwrap()).unwrap();
+        move_file(&source, &free).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&free).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_not_kept_move_to_another_volume_counts_as_bytes_to_copy() {
+        let Some(other) = other_volume() else {
+            return;
+        };
+        let shoot = Shoot::new();
+        let not_kept = other.path().join("Not kept").to_string_lossy().into_owned();
+        let plan = plan_finish(
+            shoot.path(),
+            &shoot.photos(),
+            &HashMap::new(),
+            &FinishOptions { unkept: UnkeptAction::MoveToSubfolder(not_kept), ..Default::default() },
+            0,
+        );
+        assert!(plan.bytes_to_copy > 0, "{plan:?}");
     }
 
     #[test]
@@ -2055,7 +2187,8 @@ mod tests {
         };
         let file = other.path().join("x.jpg");
         std::fs::write(&file, b"x").unwrap();
-        assert_eq!(volume_root(&file).unwrap(), Path::new("/dev/shm"));
+        let mount = std::env::var_os("FIRSTCUT_OTHER_VOLUME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/dev/shm"));
+        assert_eq!(volume_root(&file).unwrap(), std::fs::canonicalize(mount).unwrap());
     }
 
     #[test]
