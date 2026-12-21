@@ -215,7 +215,10 @@ impl FrameTrace {
             fields.insert("wall".to_string(), json!(wall - began.elapsed().as_secs_f64() * 1000.0));
             fields.insert("cpu".to_string(), json!(began.elapsed().as_secs_f64() * 1000.0));
         }
+        // Flushed each frame: the stress script watches the file to start the keys half a
+        // second after the first photograph, as a person would.
         let _ = writeln!(self.out, "{line}");
+        let _ = self.out.flush();
     }
 }
 

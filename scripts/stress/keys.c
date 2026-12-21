@@ -2,8 +2,9 @@
 // arrives. A compiled helper, because a JavaScript-for-Automation loop could not keep the rate:
 // its bridge calls bunched the presses 0.3 ms to 120 ms apart.
 //
-//   keys <keycode> <hz> <count> [cmd|-] [repeat|tap] [send log]
-//   keycodes: 124 right arrow, 123 left arrow, 12 Q
+//   keys <keycode> <hz> <count> [modifiers|-] [repeat|tap] [send log]
+//   keycodes: 124 right arrow, 123 left arrow, 12 Q, 3 F, 23 5
+//   modifiers: a comma list of cmd, ctrl, opt, shift (e.g. ctrl,cmd)
 //
 // `repeat` (the default) is what a held key sends: one key-down, then key-downs flagged as
 // auto-repeat, then the key-up. `tap` is a key-down and key-up per press. The send log is one
@@ -31,7 +32,7 @@ int main(int argc, char **argv) {
     CGKeyCode code = (CGKeyCode)atoi(argv[1]);
     double hz = atof(argv[2]);
     int count = atoi(argv[3]);
-    int command = argc > 4 && strcmp(argv[4], "cmd") == 0;
+    const char *mods = argc > 4 ? argv[4] : "-";
     int tap = argc > 5 && strcmp(argv[5], "tap") == 0;
     FILE *log = argc > 6 ? fopen(argv[6], "w") : NULL;
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
@@ -40,20 +41,27 @@ int main(int argc, char **argv) {
     CGEventRef up = CGEventCreateKeyboardEvent(source, code, false);
     if (!down || !repeat || !up) return 1;
     CGEventSetIntegerValueField(repeat, kCGKeyboardEventAutorepeat, 1);
-    // A modifier is a key of its own. Setting only the Command flag on the events latched it in
-    // the system's keyboard state, and every later arrow arrived as Cmd+arrow (a batch jump). So
-    // Command is pressed and released like a person does it, and every plain event carries no
-    // modifier flags at all.
-    CGEventRef command_down = CGEventCreateKeyboardEvent(source, 55, true);
-    CGEventRef command_up = CGEventCreateKeyboardEvent(source, 55, false);
-    if (!command_down || !command_up) return 1;
-    CGEventSetFlags(command_down, kCGEventFlagMaskCommand);
-    CGEventSetFlags(command_up, 0);
-    CGEventFlags flags = command ? kCGEventFlagMaskCommand : 0;
+    // A modifier is a key of its own. Setting only the flag on the events latched it in the
+    // system's keyboard state, and every later arrow arrived as Cmd+arrow (a batch jump). So each
+    // modifier is pressed before and released after, like a person does it.
+    struct { const char *name; CGKeyCode code; CGEventFlags flag; } table[] = {
+        { "cmd", 55, kCGEventFlagMaskCommand }, { "shift", 56, kCGEventFlagMaskShift },
+        { "opt", 58, kCGEventFlagMaskAlternate }, { "ctrl", 59, kCGEventFlagMaskControl },
+    };
+    CGEventFlags flags = 0;
+    int held[4], n_held = 0;
+    for (int m = 0; m < 4; m++) {
+        if (strstr(mods, table[m].name)) {
+            flags |= table[m].flag;
+            CGEventRef press = CGEventCreateKeyboardEvent(source, table[m].code, true);
+            CGEventSetFlags(press, flags);
+            CGEventPost(kCGHIDEventTap, press);
+            held[n_held++] = m;
+        }
+    }
     CGEventSetFlags(down, flags);
     CGEventSetFlags(repeat, flags);
     CGEventSetFlags(up, flags);
-    if (command) CGEventPost(kCGHIDEventTap, command_down);
     double period = 1000.0 / hz, start = now_ms();
     for (int i = 0; i < count; i++) {
         double sent = now_ms();
@@ -71,7 +79,12 @@ int main(int argc, char **argv) {
         }
     }
     if (!tap) CGEventPost(kCGHIDEventTap, up);
-    CGEventPost(kCGHIDEventTap, command_up);
+    for (int h = n_held - 1; h >= 0; h--) {
+        flags &= ~table[held[h]].flag;
+        CGEventRef release = CGEventCreateKeyboardEvent(source, table[held[h]].code, false);
+        CGEventSetFlags(release, flags);
+        CGEventPost(kCGHIDEventTap, release);
+    }
     if (log) fclose(log);
     printf("%d key events at %.0f Hz in %.2f s\n", count, hz, (now_ms() - start) / 1000.0);
     return 0;

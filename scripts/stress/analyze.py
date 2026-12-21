@@ -29,9 +29,21 @@ def main():
     rss = [int(l) for l in open(sys.argv[2]) if l.strip()] if len(sys.argv) > 2 else []
     hz = float(sys.argv[3]) if len(sys.argv) > 3 else None
     sent = int(sys.argv[4]) if len(sys.argv) > 4 else None
+    every = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+    opening = [f for f in every if f["phase"] in ("Culling", "Loading")]
     culling = [f for f in frames if f["phase"] in ("Culling", "Loading")]
-    first_real = next((f for f in culling if RANK[f["tier"]] >= 2), None)
-    first_any = next((f for f in culling if RANK[f["tier"]] >= 1), None)
+    first_real = next((f for f in opening if RANK[f["tier"]] >= 2), None)
+    first_any = next((f for f in opening if RANK[f["tier"]] >= 1), None)
+    ready = next((f for f in every if f["phase"] == "Culling"), None)
+    sent_times = [float(l) for l in open(sys.argv[5]) if l.strip()] if len(sys.argv) > 5 else []
+    # The window ends with the last key the driver sent: the Cmd+Q that ends the run is not a
+    # navigation key.
+    if sent_times and all("wall" in f for f in frames):
+        # The window starts at the first navigation key: the ⌃⌘F that makes the window full
+        # screen, and its animation, come before it and are not navigation.
+        first_sent, last_sent = min(sent_times) - 5, max(sent_times) + 500
+        frames = [f for f in frames if f["wall"] >= first_sent and (f["wall"] <= last_sent or f.get("keys", 0) == 0)]
+        culling = [f for f in frames if f["phase"] in ("Culling", "Loading")]
     nav = [f for f in culling if f.get("keys", 0) > 0]
     keys = sum(f.get("keys", 0) for f in frames)
     if not nav:
@@ -58,11 +70,13 @@ def main():
             to_real.append(real)
         if sharp is not None:
             to_sharp.append(sharp)
-    gaps = [f["gap"] for f in during[1:]]
+    # egui paints only when there is something to show. A gap that ends in a frame carrying
+    # input is the app waiting for the user, not the user waiting for the app.
+    gaps = [f["gap"] for f in during[1:] if f.get("keys", 0) == 0]
     cpu = [f["cpu"] for f in during]
     seconds = (end - start) / 1000
     count = lambda xs, k: sum(1 for x in xs if x == k)
-    print(f"open: first pixels {first_any['t']:.0f} ms, first real photo {first_real['t']:.0f} ms" if first_real and first_any else "open: no photo painted")
+    print(f"open: first pixels {first_any['t']:.0f} ms, first real photo {first_real['t']:.0f} ms, ready to cull {ready['t']:.0f} ms" if first_real and first_any and ready else "open: no photo painted")
     print(f"keys: sent {sent}, reached the app {keys}; photos visited {len(visits)} in {seconds:.1f} s ({len(visits)/max(seconds,1e-9):.1f}/s)")
     last = during[-1]
     print(f"ended on batch {last['batch']+1}, photo {last['index']+1}")
@@ -71,12 +85,11 @@ def main():
     print(f"frames while navigating: {len(during)}; blank {blank_frames}, thumbnail-only {thumb_frames}")
     print(f"time to real pixels per photo (ms): p50 {pct(to_real,50):.1f} p95 {pct(to_real,95):.1f} max {max(to_real, default=float('nan')):.1f}")
     print(f"time to sharp pixels per photo (ms): p50 {pct(to_sharp,50):.1f} p95 {pct(to_sharp,95):.1f} max {max(to_sharp, default=float('nan')):.1f}")
-    print(f"frame gap (ms): p50 {pct(gaps,50):.1f} p95 {pct(gaps,95):.1f} p99 {pct(gaps,99):.1f} max {max(gaps, default=0):.1f}")
+    print(f"frame gap, idle waits for input left out (ms): p50 {pct(gaps,50):.1f} p95 {pct(gaps,95):.1f} p99 {pct(gaps,99):.1f} max {max(gaps, default=0):.1f}")
     print(f"window-thread time per frame (ms): p50 {pct(cpu,50):.1f} p95 {pct(cpu,95):.1f} p99 {pct(cpu,99):.1f} max {max(cpu, default=0):.1f}")
     final = [f for f in culling if f["t"] > end]
     if final:
         print(f"after the key was released: last photo shows {final[-1]['tier']}")
-    sent_times = [float(l) for l in open(sys.argv[5]) if l.strip()] if len(sys.argv) > 5 else []
     if sent_times and all("wall" in f for f in frames):
         latency, total, k = [], 0, 0
         ordered = frames
@@ -86,6 +99,8 @@ def main():
             while k < len(sent_times) and k < total:
                 latency.append(shown - sent_times[k])
                 k += 1
+        if len(sent_times) != keys:
+            print(f"(key-to-screen latency pairs keys by count; {len(sent_times) - keys} did not arrive, so it is not exact)")
         print(f"key-to-screen latency (ms): p50 {pct(latency,50):.1f} p95 {pct(latency,95):.1f} p99 {pct(latency,99):.1f} max {max(latency, default=float('nan')):.1f}")
     if rss:
         print(f"memory (RSS): max {max(rss)/1024:.0f} MB, end {rss[-1]/1024:.0f} MB")
