@@ -6,7 +6,10 @@ and best tier of pixels the loupe had for it, and how long the photograph took t
 pixels (the camera preview or better) and sharp pixels (display or exact). "none" is a blank
 loupe ("decoding..."); "thumbnail" is a 256 px strip image stretched over the loupe.
 
-    analyze.py trace.jsonl [rss.txt] [hz] [keys]
+    analyze.py trace.jsonl [rss.txt] [hz] [keys] [sent.txt]
+
+Key-to-screen latency: key n was sent at sent[n]; the window handles it in the first frame whose
+running key count reaches n, and shows the result in the frame after that one.
 """
 import json, sys, statistics
 
@@ -73,6 +76,17 @@ def main():
     final = [f for f in culling if f["t"] > end]
     if final:
         print(f"after the key was released: last photo shows {final[-1]['tier']}")
+    sent_times = [float(l) for l in open(sys.argv[5]) if l.strip()] if len(sys.argv) > 5 else []
+    if sent_times and all("wall" in f for f in frames):
+        latency, total, k = [], 0, 0
+        ordered = frames
+        for i, f in enumerate(ordered):
+            total += f.get("keys", 0)
+            shown = ordered[i + 1]["wall"] if i + 1 < len(ordered) else f["wall"]
+            while k < len(sent_times) and k < total:
+                latency.append(shown - sent_times[k])
+                k += 1
+        print(f"key-to-screen latency (ms): p50 {pct(latency,50):.1f} p95 {pct(latency,95):.1f} p99 {pct(latency,99):.1f} max {max(latency, default=float('nan')):.1f}")
     if rss:
         print(f"memory (RSS): max {max(rss)/1024:.0f} MB, end {rss[-1]/1024:.0f} MB")
 
