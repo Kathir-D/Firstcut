@@ -23,6 +23,7 @@
 //! never deadlock.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -1340,6 +1341,7 @@ impl Session {
         }
 
         let undone = firstcut_fileops::undo_ops(&executed);
+        self.remove_emptied_finish_folders(&executed);
         {
             // The run is consumed, so a second "Undo Finish" reverses the one before it instead
             // of trying the same files again; except a reversal that failed for a reason that can
@@ -1376,6 +1378,17 @@ impl Session {
     /// Marks the top-level folders Finish put files into *inside the shoot*, so a rescan does not
     /// find the photos it just moved and bring them back into the cull.
     fn mark_finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp]) {
+        for folder in self.finish_folders(executed) {
+            let marker = folder.join(firstcut_meta::meta::FINISH_MARKER);
+            if !marker.exists() {
+                let _ = fs_write_marker(&marker);
+            }
+        }
+    }
+
+    /// The top-level folders inside the shoot that a run's finished operations put files into.
+    fn finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp]) -> std::collections::BTreeSet<PathBuf> {
+        let mut folders = std::collections::BTreeSet::new();
         for op in executed.iter().filter(|op| op.is_done()) {
             let Some(dst) = op.dst.as_deref() else {
                 continue;
@@ -1387,9 +1400,23 @@ impl Session {
             let (Some(first), Some(_file)) = (parts.next(), parts.next()) else {
                 continue; // a file straight in the shoot folder is not inside a new folder
             };
-            let marker = self.folder.join(first.as_os_str()).join(firstcut_meta::meta::FINISH_MARKER);
-            if !marker.exists() {
-                let _ = fs_write_marker(&marker);
+            folders.insert(self.folder.join(first.as_os_str()));
+        }
+        folders
+    }
+
+    /// After an undo, removes each Finish folder that holds nothing but its marker, so the shoot
+    /// looks as it did before the run. A folder with anything else in it, a file the user put
+    /// there or one undo could not move back, stays as it is.
+    fn remove_emptied_finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp]) {
+        for folder in self.finish_folders(executed) {
+            let Ok(entries) = fs::read_dir(&folder) else {
+                continue;
+            };
+            let names: Vec<_> = entries.filter_map(|entry| entry.ok().map(|entry| entry.file_name())).collect();
+            if names.len() == 1 && names.iter().all(|name| name == firstcut_meta::meta::FINISH_MARKER) {
+                let _ = fs::remove_file(folder.join(firstcut_meta::meta::FINISH_MARKER));
+                let _ = fs::remove_dir(&folder);
             }
         }
     }
@@ -2259,6 +2286,35 @@ mod tests {
 
         // A second undo has nothing left to reverse.
         assert!(session.undo_finish().unwrap().nothing_to_undo);
+    }
+
+    #[test]
+    fn undo_removes_a_finish_folder_it_emptied_but_not_one_with_other_files() {
+        let folder = six_jpegs();
+        let sessions = tempfile::tempdir().unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        let id = |n: u32| firstcut_batching::batch::photo_id(&format!("IMG_{n:04}.JPG"));
+        session.set_rating(id(1), Rating::stars(5)).unwrap();
+        let options = firstcut_fileops::FinishOptions {
+            unkept: firstcut_fileops::UnkeptAction::MoveToSubfolder("_Not kept".to_string()),
+            ..Default::default()
+        };
+
+        // A clean undo leaves the shoot as it was: no "_Not kept" folder with only a marker.
+        let run = session.execute_finish(&session.plan_finish(&options).unwrap()).unwrap();
+        assert!(run.summary.is_clean(), "{:?}", run.summary.failed);
+        assert!(folder.path().join("_Not kept").join(firstcut_meta::meta::FINISH_MARKER).exists());
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert!(!folder.path().join("_Not kept").exists(), "the emptied folder is gone");
+        assert_eq!(names(folder.path()).len(), 6);
+
+        // A file the user put in the folder keeps the folder, and the file, where they are.
+        let run = session.execute_finish(&session.plan_finish(&options).unwrap()).unwrap();
+        assert!(run.summary.is_clean(), "{:?}", run.summary.failed);
+        fs::write(folder.path().join("_Not kept").join("notes.txt"), "mine").unwrap();
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert!(folder.path().join("_Not kept").join("notes.txt").exists());
+        assert_eq!(names(folder.path()).len(), 6);
     }
 
     #[test]
