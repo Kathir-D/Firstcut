@@ -687,9 +687,16 @@ struct DebugHud {
 impl DebugHud {
     const FRAMES: usize = 120;
 
+    /// A longer gap is egui waiting for input, not a slow frame: the window paints only when
+    /// something changes, so an idle second is not a stall and is left out.
+    const IDLE_MS: f64 = 250.0;
+
     fn record(&mut self, began: Instant, work_ms: f64) {
         if let Some(last) = self.last_began {
-            push_capped(&mut self.gaps, began.duration_since(last).as_secs_f64() * 1000.0, Self::FRAMES);
+            let gap = began.duration_since(last).as_secs_f64() * 1000.0;
+            if gap < Self::IDLE_MS {
+                push_capped(&mut self.gaps, gap, Self::FRAMES);
+            }
         }
         self.last_began = Some(began);
         push_capped(&mut self.work, work_ms, Self::FRAMES);
@@ -1225,6 +1232,9 @@ mod tests {
         assert_eq!(percentile(&hud.work, 0.0), 80.0);
         assert!((percentile(&hud.gaps, 0.5) - 16.0).abs() < 0.01);
         assert_eq!(percentile(&std::collections::VecDeque::new(), 0.5), 0.0);
+        // Six idle seconds while nobody touches the keyboard are not a six-second frame.
+        hud.record(start + Duration::from_millis(200 * 16 + 6_000), 0.5);
+        assert!(percentile(&hud.gaps, 1.0) < DebugHud::IDLE_MS, "the idle wait is left out");
         assert!(hud.resident_bytes().is_some_and(|bytes| bytes > 0), "this process reports its memory");
     }
 
