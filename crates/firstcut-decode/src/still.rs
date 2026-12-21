@@ -117,6 +117,14 @@ fn convert_heif(path: &Path, target_edge: u32, out: &Path) -> Result<(), String>
     run_converter("/usr/bin/sips", &args, out)
 }
 
+/// The `-Edge` the Windows script gets. Its parameter is an `[int]`: the native size's
+/// `u32::MAX` does not fit, PowerShell refuses to bind it, and the photo never opened. The
+/// script reads 0 as "keep the native size", which is what `u32::MAX` means here.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn script_edge(target_edge: u32) -> i32 {
+    i32::try_from(target_edge).unwrap_or(0)
+}
+
 /// Windows has no command-line HEIF converter, but WIC (through WPF's `BitmapDecoder`) reads HEIF
 /// when the HEIF Image Extension is installed, which is the default on Windows 10/11. The script
 /// is static; the paths arrive as arguments, never interpolated into it.
@@ -155,7 +163,7 @@ try {
         "-Out".into(),
         out.into(),
         "-Edge".into(),
-        target_edge.to_string().into(),
+        script_edge(target_edge).to_string().into(),
     ];
     let result = run_converter("powershell.exe", &args, out);
     let _ = std::fs::remove_file(&script);
@@ -189,6 +197,13 @@ mod tests {
     use super::*;
     use crate::{apply_orientation, decode_display_at};
     use firstcut_meta::meta::{FileKind, PhotoMeta};
+
+    #[test]
+    fn the_native_size_reaches_the_windows_script_as_a_number_it_can_bind() {
+        assert_eq!(script_edge(u32::MAX), 0, "native size is 0 to the script, not an Int32 overflow");
+        assert_eq!(script_edge(2560), 2560);
+        assert_eq!(script_edge(0), 0);
+    }
 
     /// A 3×2 RGBA frame whose pixels are all distinct, so a rotation cannot pass by accident.
     fn pixels() -> Vec<u8> {
