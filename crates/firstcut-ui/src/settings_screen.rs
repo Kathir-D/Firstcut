@@ -545,7 +545,7 @@ fn binding_label(command: &str, argument: Option<i64>) -> String {
 }
 
 /// Human labels for Settings → Viewer; the enum's Debug name is not what v1 showed.
-fn field_label(field: InfoFieldJson) -> &'static str {
+pub(crate) fn field_label(field: InfoFieldJson) -> &'static str {
     match field {
         InfoFieldJson::FileName => "File name",
         InfoFieldJson::CaptureTime => "Capture time",

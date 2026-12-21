@@ -18,6 +18,7 @@ use egui::{Color32, FontId, Image, Key, RichText, Sense, Stroke, TextureHandle, 
 use firstcut_engine::keymap::{KeyBinding, KeyChord, KeyName, Modifier};
 use firstcut_engine::model::{Model, Phase};
 use firstcut_engine::registry::{REGISTRY, dispatch};
+use firstcut_engine::settings::InfoFieldJson;
 use firstcut_types::{Flag, Histogram, PhotoId, Rating, RatingMode, Tier};
 use serde_json::{Value as Json, json};
 
@@ -994,22 +995,39 @@ impl CullScreen {
     /// The histogram is already computed from the **oriented** display frame
     /// (`firstcut_decode::histogram`), so this panel never rotates or resamples anything.
     fn info_panel(&self, ui: &mut egui::Ui, model: &Model, histogram: Option<&Histogram>) {
+        // Settings → Viewer → Info Panel Fields decides what shows, in its order.
+        let fields = model.viewer_settings().info_fields;
         egui::Panel::right("info-panel").exact_size(280.0).frame(egui::Frame::new().fill(STRIP).inner_margin(12.0)).show(ui, |panel| {
             let Some(photo) = model.current_photo() else {
                 panel.label(RichText::new("Nothing selected").weak());
                 return;
             };
-            panel.label(RichText::new(file_name_of(&photo.meta.rel_path)).strong().color(FOREGROUND));
-            panel.add_space(6.0);
-            for line in capture_lines(photo) {
-                panel.label(RichText::new(line).small().color(FOREGROUND));
+            if fields.contains(&InfoFieldJson::FileName) {
+                panel.label(RichText::new(file_name_of(&photo.meta.rel_path)).strong().color(FOREGROUND));
+                panel.add_space(6.0);
             }
-            panel.add_space(4.0);
-            panel.label(RichText::new(rating_summary(&photo.rating, model.settings().rating_mode)).small().color(ACCENT));
-
-            panel.add_space(12.0);
-            panel.label(RichText::new("HISTOGRAM").small().weak());
-            draw_histogram(panel, histogram);
+            // A fixed label column and a one-line value: a long value (a folder path) is cut
+            // with "…" and shown whole on hover, so it never pushes the panel wider.
+            for field in &fields {
+                if matches!(field, InfoFieldJson::FileName | InfoFieldJson::Histogram) {
+                    continue;
+                }
+                let Some(value) = info_value(*field, photo, model) else { continue };
+                panel.horizontal(|row| {
+                    let label = RichText::new(crate::settings_screen::field_label(*field)).small().weak();
+                    row.allocate_ui_with_layout(vec2(96.0, 14.0), egui::Layout::left_to_right(egui::Align::Center), |cell| {
+                        cell.set_min_width(96.0);
+                        cell.add(egui::Label::new(label).truncate());
+                    });
+                    let color = if *field == InfoFieldJson::Rating { ACCENT } else { FOREGROUND };
+                    row.add(egui::Label::new(RichText::new(value).small().color(color)).truncate());
+                });
+            }
+            if fields.contains(&InfoFieldJson::Histogram) {
+                panel.add_space(12.0);
+                panel.label(RichText::new("HISTOGRAM").small().weak());
+                draw_histogram(panel, histogram);
+            }
         });
     }
 
@@ -1214,46 +1232,80 @@ impl CullScreen {
 
 /// The capture fields the Info panel lists, in v1's order. Missing fields are omitted rather
 /// than printed as placeholders.
-fn capture_lines(photo: &firstcut_engine::model::PhotoVm) -> Vec<String> {
+/// One Info panel value, or `None` when the file does not carry it (the row is then left out
+/// rather than shown empty).
+fn info_value(field: InfoFieldJson, photo: &firstcut_engine::model::PhotoVm, model: &Model) -> Option<String> {
     let meta = &photo.meta;
-    let mut lines = Vec::new();
-    let mut exposure = Vec::new();
-    if let Some(focal) = meta.focal_length_mm {
-        exposure.push(format!("{focal:.0} mm"));
+    match field {
+        InfoFieldJson::FileName => Some(file_name_of(&meta.rel_path)),
+        InfoFieldJson::CaptureTime => {
+            meta.capture_time.as_ref().map(|time| capture_time_label(time.unix_ms, time.offset_minutes.unwrap_or(0), time.subsec_resolution_ms))
+        }
+        InfoFieldJson::Camera => match (meta.camera_make.as_deref(), meta.camera_model.as_deref()) {
+            // Canon writes "Canon" and "Canon EOS R8": the model alone already says it.
+            (Some(make), Some(model)) if model.to_lowercase().starts_with(&make.to_lowercase()) => Some(model.to_string()),
+            (Some(make), Some(model)) => Some(format!("{make} {model}")),
+            (make, model) => make.or(model).map(str::to_string),
+        },
+        InfoFieldJson::Lens => meta.lens_model.clone(),
+        InfoFieldJson::FocalLength => meta.focal_length_mm.map(|focal| format!("{focal:.0} mm")),
+        InfoFieldJson::Shutter => meta.exposure_time_s.map(|seconds| {
+            if seconds >= 1.0 {
+                format!("{seconds:.1} s")
+            } else if seconds > 0.0 {
+                format!("1/{} s", (1.0 / seconds).round())
+            } else {
+                String::from("0 s")
+            }
+        }),
+        InfoFieldJson::Aperture => meta.f_number.map(|f_number| format!("f/{f_number:.1}")),
+        InfoFieldJson::Iso => meta.iso.map(|iso| iso.to_string()),
+        InfoFieldJson::ExposureCompensation => meta.exposure_comp_ev.map(|ev| format!("{ev:+.1} EV")),
+        InfoFieldJson::Metering => meta.metering_mode.clone(),
+        InfoFieldJson::AfMode => meta.af.as_ref().and_then(|af| af.area_mode.clone()),
+        InfoFieldJson::DriveMode => meta.drive_mode.clone(),
+        InfoFieldJson::ShutterMode => meta.shutter_mode.clone(),
+        InfoFieldJson::ShutterCount => meta.shutter_count.map(|count| count.to_string()),
+        InfoFieldJson::Dimensions => (meta.width > 0 && meta.height > 0).then(|| format!("{} × {}", meta.width, meta.height)),
+        InfoFieldJson::FileSize => Some(format!("{:.1} MB", meta.file_size as f64 / 1_000_000.0)),
+        InfoFieldJson::FolderPath => {
+            // The shoot folder's name and any subfolder inside it: the part that tells two
+            // shoots or two card rolls apart. The full path is in File → Reveal.
+            let shoot = model.folder()?.file_name()?.to_string_lossy().into_owned();
+            let inside = Path::new(&meta.rel_path).parent().filter(|parent| !parent.as_os_str().is_empty());
+            Some(match inside {
+                Some(inside) => format!("{shoot}/{}", inside.display()),
+                None => shoot,
+            })
+        }
+        InfoFieldJson::Rating => Some(rating_summary(&photo.rating, model.settings().rating_mode)),
+        InfoFieldJson::Batch => {
+            let batches = model.batches().len();
+            let size = model.current_batch().map_or(0, |batch| batch.count());
+            Some(format!("{} of {batches} · photo {} of {size}", model.current_batch_index() + 1, model.current_photo_index() + 1))
+        }
+        InfoFieldJson::Histogram => None,
     }
-    if let Some(f_number) = meta.f_number {
-        exposure.push(format!("f/{f_number:.1}"));
-    }
-    if let Some(seconds) = meta.exposure_time_s {
-        exposure.push(if seconds >= 1.0 {
-            format!("{seconds:.1} s")
-        } else if seconds > 0.0 {
-            format!("1/{} s", (1.0 / seconds).round())
-        } else {
-            String::from("0 s")
-        });
-    }
-    if let Some(iso) = meta.iso {
-        exposure.push(format!("ISO {iso}"));
-    }
-    if !exposure.is_empty() {
-        lines.push(exposure.join(" · "));
-    }
-    let mut camera = Vec::new();
-    if let Some(make) = meta.camera_make.as_deref() {
-        camera.push(make.to_string());
-    }
-    if let Some(model) = meta.camera_model.as_deref() {
-        camera.push(model.to_string());
-    }
-    if !camera.is_empty() {
-        lines.push(camera.join(" "));
-    }
-    if let Some(lens) = meta.lens_model.as_deref() {
-        lines.push(lens.to_string());
-    }
-    lines.push(format!("{} × {}", meta.width, meta.height));
-    lines
+}
+
+/// The capture time as the camera's clock read it: the local wall time, with hundredths when
+/// the camera wrote them (a burst at 40 fps differs only there).
+fn capture_time_label(unix_ms: i64, offset_minutes: i16, subsec_resolution_ms: u16) -> String {
+    let local_ms = unix_ms + i64::from(offset_minutes) * 60_000;
+    let (days, ms) = (local_ms.div_euclid(86_400_000), local_ms.rem_euclid(86_400_000));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let seconds = ms / 1000;
+    let clock = format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}", seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    if subsec_resolution_ms < 1000 { format!("{clock}.{:02}", ms % 1000 / 10) } else { clock }
 }
 
 /// Draws the 64-bin luma area and the red/green/blue traces. Each channel is normalised on the
@@ -1873,6 +1925,14 @@ mod tests {
         assert_eq!(rating_summary(&Rating::default(), RatingMode::Stars), "unrated");
         assert_eq!(rating_summary(&Rating { keep: true, ..Rating::default() }, RatingMode::KeepNotKeep), "keep");
         assert_eq!(rating_summary(&Rating::default(), RatingMode::KeepNotKeep), "not keep");
+    }
+
+    #[test]
+    fn the_capture_time_reads_as_the_camera_clock() {
+        // 2026-08-27 19:54:00.37 local, written at UTC+02:00.
+        let local = 1_787_860_440_370i64;
+        assert_eq!(capture_time_label(local - 120 * 60_000, 120, 10), "2026-08-27 19:54:00.37");
+        assert_eq!(capture_time_label(local - 370, 0, 1000), "2026-08-27 19:54:00");
     }
 
     #[test]

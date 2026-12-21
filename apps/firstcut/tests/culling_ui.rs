@@ -595,3 +595,30 @@ fn a_photo_that_failed_to_decode_shows_the_reason() {
     harness.run();
     assert!(harness.query_by_label("decoding…").is_some());
 }
+
+/// Settings → Viewer → Info Panel Fields decides what the Info panel shows.
+#[test]
+fn the_info_panel_shows_only_the_fields_the_user_chose() {
+    let (sessions, _folder, mut model) = shoot();
+    let bank = bank(&model, &[(160, 32, 32)]);
+    model.attach_settings_store(firstcut_engine::settings::SettingsStore::at(&sessions.path().join("settings.json")));
+    let mut viewer = model.viewer_settings();
+    viewer
+        .info_fields
+        .retain(|field| !matches!(field, firstcut_engine::settings::InfoFieldJson::Histogram | firstcut_engine::settings::InfoFieldJson::Dimensions));
+    model.set_viewer_settings(viewer);
+    let state = std::cell::RefCell::new(model);
+    let screen = std::cell::RefCell::new(CullScreen::new());
+    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+        let mut model = state.borrow_mut();
+        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        screen.borrow_mut().show(ui, &mut model, &images);
+    });
+    harness.run();
+    harness.key_press(egui::Key::I);
+    harness.run();
+    assert!(harness.query_by_label("File size").is_some(), "a chosen field shows");
+    assert!(harness.query_by_label("Batch").is_some(), "a chosen field shows");
+    assert!(harness.query_by_label("Dimensions").is_none(), "a field turned off is not shown");
+    assert!(harness.query_by_label("HISTOGRAM").is_none(), "the histogram turned off is not drawn");
+}
