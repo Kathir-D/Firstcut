@@ -290,6 +290,37 @@ mod tests {
     /// not set — which a test cannot arrange without unsetting the environment for every other
     /// test in the binary. `sessions_dir` therefore takes the home directory as an argument and
     /// the exported one reads the environment, so the failure is reachable without touching it.
+    /// Each platform keeps its data where its users look for it. Windows has no `HOME` for a
+    /// normal process, so a `HOME`-only rule left Windows unable to open any shoot.
+    #[test]
+    fn the_data_folder_follows_the_platform_convention() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| OsString::from(value))
+        };
+        let dir = crate::db::app_dir_from(env(&[("HOME", "/h"), ("APPDATA", "/a"), ("XDG_DATA_HOME", "/x"), ("USERPROFILE", "/u")]));
+        let expected = if cfg!(target_os = "macos") {
+            PathBuf::from("/h/Library/Application Support/Firstcut")
+        } else if cfg!(windows) {
+            PathBuf::from("/a").join("Firstcut")
+        } else {
+            PathBuf::from("/x/Firstcut")
+        };
+        assert_eq!(dir, Some(expected));
+        // The fallbacks when the first choice is not set (or set to nothing).
+        let fallback = crate::db::app_dir_from(env(&[("HOME", "/h"), ("APPDATA", ""), ("XDG_DATA_HOME", ""), ("USERPROFILE", "/u")]));
+        let expected = if cfg!(target_os = "macos") {
+            PathBuf::from("/h/Library/Application Support/Firstcut")
+        } else if cfg!(windows) {
+            PathBuf::from("/u").join("AppData").join("Roaming").join("Firstcut")
+        } else {
+            PathBuf::from("/h/.local/share/Firstcut")
+        };
+        assert_eq!(fallback, Some(expected));
+        assert_eq!(crate::db::app_dir_from(env(&[])), None, "nothing set is a named error upstream, not a guess");
+    }
+
     #[test]
     fn no_home_directory_is_a_named_error_not_a_guess() {
         let missing = crate::db::sessions_dir_in(None).unwrap_err();

@@ -1,7 +1,8 @@
 //! Opening the session database: where it lives, which one belongs to a folder, and the pragmas
 //! that make it safe to write from a background thread (todo.md §11).
 //!
-//! Layout: `~/Library/Application Support/Firstcut/Sessions/<hash>.sqlite`, one file per shoot.
+//! Layout: `<app data>/Firstcut/Sessions/<hash>.sqlite`, one file per shoot ([`app_dir_from`]
+//! names the folder on each platform; on macOS it is `~/Library/Application Support`).
 //! See [`crate::identity`] for how the name is derived and how a moved folder is re-matched.
 
 use std::path::{Path, PathBuf};
@@ -13,10 +14,32 @@ use super::error::{Result, StoreError};
 use super::identity::{FolderIdentity, VolumeIdentity};
 use super::schema;
 
-/// `~/Library/Application Support/Firstcut/Sessions`, created on demand.
+/// The `Sessions` folder in this platform's per-user data folder (see [`app_dir_from`]),
+/// created on demand.
 pub fn sessions_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    sessions_dir_in(home)
+    app_dir_from(|name| std::env::var_os(name)).map(|dir| dir.join("Sessions")).ok_or(StoreError::NoHomeDir)
+}
+
+/// Firstcut's per-user data folder, from the environment `env` reads:
+///
+/// - macOS: `~/Library/Application Support/Firstcut` (v1's folder, so an upgrade keeps its
+///   sessions and settings);
+/// - Windows: `%APPDATA%\Firstcut` (a Windows process usually has no `HOME`);
+/// - Linux and the rest: `$XDG_DATA_HOME/Firstcut`, else `~/.local/share/Firstcut`.
+///
+/// `None` when the variables it needs are not set. The environment is a parameter so every
+/// platform's rule is testable without changing the test process's own environment.
+pub fn app_dir_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |name: &str| env(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if cfg!(target_os = "macos") {
+        return set("HOME").map(|home| home.join("Library").join("Application Support").join("Firstcut"));
+    }
+    if cfg!(windows) {
+        return set("APPDATA")
+            .or_else(|| set("USERPROFILE").map(|profile| profile.join("AppData").join("Roaming")))
+            .map(|data| data.join("Firstcut"));
+    }
+    set("XDG_DATA_HOME").or_else(|| set("HOME").map(|home| home.join(".local").join("share"))).map(|data| data.join("Firstcut"))
 }
 
 /// [`sessions_dir`] against an explicit home directory, so the one failure here — no `HOME`, which
