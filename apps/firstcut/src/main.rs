@@ -184,6 +184,8 @@ struct Shell {
     rescan_job: Option<RescanJob>,
     /// `FIRSTCUT_TRACE=<file>`: one JSON line per painted frame, for the navigation stress test.
     trace: Option<FrameTrace>,
+    /// Settings → Performance → Debug HUD: live frame timings, decode queue and memory.
+    hud: DebugHud,
     /// Handed to the threads that deliver work, so a result is painted when it lands.
     ctx: egui::Context,
 }
@@ -279,6 +281,7 @@ impl Shell {
             change_seen: None,
             rescan_job: None,
             trace: FrameTrace::from_env(),
+            hud: DebugHud::default(),
             ctx,
         };
         // The Welcome screen lists the shoots already in this sessions directory; a folder
@@ -521,9 +524,16 @@ impl eframe::App for Shell {
             self.start_open(folder);
         }
 
+        let current_tier = current_id.map_or("none", |id| self.bank.painted_tier(id));
+        let work_ms = began.elapsed().as_secs_f64() * 1000.0;
+        self.hud.record(began, work_ms);
+        if self.model.performance_settings().debug_hud {
+            self.hud.show(ui.ctx(), &self.bank, current_tier);
+        }
+
         self.frames_painted += 1;
         if let Some(trace) = self.trace.as_mut() {
-            let tier = current_id.map_or("none", |id| self.bank.painted_tier(id));
+            let tier = current_tier;
             trace.record(
                 began,
                 json!({
@@ -656,6 +666,103 @@ impl Shell {
         image.save(&path).map_err(|e| format!("writing {}: {e}", path.display()))?;
         Ok(json!({ "path": path.display().to_string() }))
     }
+}
+
+// ---- debug HUD ----------------------------------------------------------------------------
+
+/// What the Debug HUD shows: the last two seconds of frames, the decode queue, the cache and the
+/// process's resident memory. Timings are recorded every frame whether or not it is shown, so
+/// turning it on shows history at once.
+#[derive(Default)]
+struct DebugHud {
+    /// Milliseconds between frame starts, and the window thread's own time per frame.
+    gaps: std::collections::VecDeque<f64>,
+    work: std::collections::VecDeque<f64>,
+    last_began: Option<Instant>,
+    system: Option<sysinfo::System>,
+    rss: Option<u64>,
+    rss_read: Option<Instant>,
+}
+
+impl DebugHud {
+    const FRAMES: usize = 120;
+
+    fn record(&mut self, began: Instant, work_ms: f64) {
+        if let Some(last) = self.last_began {
+            push_capped(&mut self.gaps, began.duration_since(last).as_secs_f64() * 1000.0, Self::FRAMES);
+        }
+        self.last_began = Some(began);
+        push_capped(&mut self.work, work_ms, Self::FRAMES);
+    }
+
+    /// Resident memory, read at most twice a second: the read is a system call, not free.
+    fn resident_bytes(&mut self) -> Option<u64> {
+        if self.rss_read.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+            return self.rss;
+        }
+        self.rss_read = Some(Instant::now());
+        if self.system.is_none() {
+            self.system = sysinfo::System::new().ok();
+        }
+        let pid = sysinfo::get_current_pid().ok();
+        self.rss = match (self.system.as_mut(), pid) {
+            (Some(system), Some(pid)) => {
+                system.refresh_processes_specifics(
+                    sysinfo::ProcessesToUpdate::Some(&[pid]),
+                    false,
+                    sysinfo::ProcessRefreshKind::nothing().with_memory(),
+                );
+                system.process(pid).map(sysinfo::Process::memory)
+            }
+            _ => None,
+        };
+        self.rss
+    }
+
+    fn show(&mut self, ctx: &egui::Context, bank: &DecodeBank, tier: &str) {
+        let megabytes = |bytes: usize| bytes as f64 / 1_048_576.0;
+        let lines = [
+            format!("frame   p50 {:5.1}  max {:5.1} ms", percentile(&self.gaps, 0.5), percentile(&self.gaps, 1.0)),
+            format!("window  p50 {:5.1}  max {:5.1} ms", percentile(&self.work, 0.5), percentile(&self.work, 1.0)),
+            format!("decode  {} in flight · showing {tier}", bank.pipeline.in_flight()),
+            format!(
+                "cache   thumb {:.0} · preview {:.0} · display {:.0} · exact {:.0} MB",
+                megabytes(bank.pipeline.cached_bytes(Tier::Thumbnail)),
+                megabytes(bank.pipeline.cached_bytes(Tier::Preview)),
+                megabytes(bank.pipeline.cached_bytes(Tier::Display)),
+                megabytes(bank.pipeline.cached_bytes(Tier::ExactRaw)),
+            ),
+            match self.resident_bytes() {
+                Some(bytes) => format!("memory  {:.2} GB resident", bytes as f64 / 1_073_741_824.0),
+                None => String::from("memory  unknown"),
+            },
+        ];
+        egui::Area::new(egui::Id::unique("debug-hud")).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 84.0)).show(
+            ctx,
+            |area| {
+                egui::Frame::new().fill(egui::Color32::from_black_alpha(200)).corner_radius(6.0).inner_margin(8.0).show(area, |frame| {
+                    for line in lines {
+                        frame.label(egui::RichText::new(line).monospace().size(11.0).color(egui::Color32::from_gray(220)));
+                    }
+                });
+            },
+        );
+    }
+}
+
+fn push_capped(values: &mut std::collections::VecDeque<f64>, value: f64, cap: usize) {
+    if values.len() == cap {
+        values.pop_front();
+    }
+    values.push_back(value);
+}
+
+/// The `q` quantile (0 = smallest, 1 = largest) of the recorded values, 0 when there are none.
+fn percentile(values: &std::collections::VecDeque<f64>, q: f64) -> f64 {
+    let mut sorted: Vec<f64> = values.iter().copied().collect();
+    sorted.sort_by(f64::total_cmp);
+    let index = ((sorted.len().saturating_sub(1)) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted.get(index).copied().unwrap_or(0.0)
 }
 
 // ---- decoding -----------------------------------------------------------------------------
@@ -1104,6 +1211,21 @@ mod tests {
         assert_eq!(cache_budget(None, 0.4) as u64, 4 * GIB, "no reading keeps the old baseline");
         assert_eq!(cache_budget(Some(8 * GIB), 0.0001) as u64, GIB / 2, "the floor");
         assert!(physical_memory().is_some_and(|bytes| bytes >= GIB), "this machine reports its RAM");
+    }
+
+    #[test]
+    fn the_hud_keeps_the_last_frames_and_reads_their_spread() {
+        let mut hud = DebugHud::default();
+        let start = Instant::now();
+        for frame in 0..200u64 {
+            hud.record(start + Duration::from_millis(frame * 16), frame as f64);
+        }
+        assert_eq!(hud.work.len(), DebugHud::FRAMES, "only the last frames are kept");
+        assert_eq!(percentile(&hud.work, 1.0), 199.0);
+        assert_eq!(percentile(&hud.work, 0.0), 80.0);
+        assert!((percentile(&hud.gaps, 0.5) - 16.0).abs() < 0.01);
+        assert_eq!(percentile(&std::collections::VecDeque::new(), 0.5), 0.0);
+        assert!(hud.resident_bytes().is_some_and(|bytes| bytes > 0), "this process reports its memory");
     }
 
     #[test]
