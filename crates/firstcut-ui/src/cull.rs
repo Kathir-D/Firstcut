@@ -16,10 +16,10 @@ use std::sync::Arc;
 
 use egui::{Color32, FontId, Image, Key, RichText, Sense, Stroke, TextureHandle, Vec2, pos2, vec2};
 use firstcut_engine::keymap::{KeyBinding, KeyChord, KeyName, Modifier};
-use firstcut_engine::model::{Model, Phase};
+use firstcut_engine::model::{GeneralSettings, Model, Phase};
 use firstcut_engine::registry::{REGISTRY, dispatch};
 use firstcut_engine::settings::InfoFieldJson;
-use firstcut_types::{Flag, Histogram, PhotoId, Rating, RatingMode, Tier};
+use firstcut_types::{Flag, Histogram, PhotoId, Rating, RatingMode, Tier, display_rating_at};
 use serde_json::{Value as Json, json};
 
 use crate::FrameImages;
@@ -777,8 +777,14 @@ impl CullScreen {
         let mut panes: Vec<Thumb> = Vec::new();
         if let Some(batch) = model.current_batch() {
             for (photo_index, photo_id) in batch.photo_ids.iter().enumerate().skip(start).take(count) {
-                let Some(photo) = model.photos().iter().find(|photo| photo.meta.id == *photo_id) else { continue };
-                panes.push(Thumb { id: photo_id.0, batch_index, photo_index, file_name: file_name_of(&photo.meta.rel_path), rating: photo.rating });
+                let Some(photo) = model.photo(*photo_id) else { continue };
+                panes.push(Thumb {
+                    id: photo_id.0,
+                    batch_index,
+                    photo_index,
+                    file_name: file_name_of(&photo.meta.rel_path),
+                    mark: mark_label(&photo.rating, model.settings()),
+                });
             }
         }
         let pane_count = panes.len().max(1) as f32;
@@ -824,7 +830,7 @@ impl CullScreen {
                 panel.painter().text(
                     rect.left_bottom() + vec2(6.0, -5.0),
                     egui::Align2::LEFT_BOTTOM,
-                    format!("{}   {}", pane.file_name, stars_label(&pane.rating)),
+                    format!("{}   {}", pane.file_name, pane.mark),
                     FontId::proportional(12.0),
                     name_color,
                 );
@@ -866,8 +872,14 @@ impl CullScreen {
         let mut cells: Vec<Thumb> = Vec::new();
         if let Some(batch) = model.current_batch() {
             for (photo_index, photo_id) in batch.photo_ids.iter().enumerate() {
-                let Some(photo) = model.photos().iter().find(|photo| photo.meta.id == *photo_id) else { continue };
-                cells.push(Thumb { id: photo_id.0, batch_index, photo_index, file_name: file_name_of(&photo.meta.rel_path), rating: photo.rating });
+                let Some(photo) = model.photo(*photo_id) else { continue };
+                cells.push(Thumb {
+                    id: photo_id.0,
+                    batch_index,
+                    photo_index,
+                    file_name: file_name_of(&photo.meta.rel_path),
+                    mark: mark_label(&photo.rating, model.settings()),
+                });
             }
         }
         let current_id = model.current_photo_id().map(|id| id.0);
@@ -1075,7 +1087,13 @@ impl CullScreen {
                     let first = cells.partition_point(|cell| cell.3 + STRIP_PITCH < viewport.min.x);
                     for &(batch_index, photo_index, id, left) in cells.iter().skip(first).take_while(|cell| cell.3 <= viewport.max.x) {
                         let Some(photo) = model.photo(id) else { continue };
-                        let thumb = Thumb { id: id.0, batch_index, photo_index, file_name: file_name_of(&photo.meta.rel_path), rating: photo.rating };
+                        let thumb = Thumb {
+                            id: id.0,
+                            batch_index,
+                            photo_index,
+                            file_name: file_name_of(&photo.meta.rel_path),
+                            mark: mark_label(&photo.rating, model.settings()),
+                        };
                         if let Some(pixels) = images.thumbs.get(&thumb.id) {
                             touch_texture(&mut self.texture_order, (thumb.id, pixels.size));
                             load_texture(&mut self.textures, row.ctx(), thumb.id, pixels);
@@ -1212,8 +1230,7 @@ impl CullScreen {
         let photo_count = model.current_batch().map_or(0, |batch| batch.photo_ids.len());
         let photo_index = model.current_photo_index();
         let counts = model.counts_by_tier();
-        let review =
-            model.current_photo().map_or_else(|| String::from("no photo"), |photo| rating_summary(&photo.rating, model.settings().rating_mode));
+        let review = model.current_photo().map_or_else(|| String::from("no photo"), |photo| rating_summary(&photo.rating, model.settings()));
 
         egui::Area::new(egui::Id::unique("cull-progress-hud"))
             .order(egui::Order::Foreground)
@@ -1278,7 +1295,7 @@ fn info_value(field: InfoFieldJson, photo: &firstcut_engine::model::PhotoVm, mod
                 None => shoot,
             })
         }
-        InfoFieldJson::Rating => Some(rating_summary(&photo.rating, model.settings().rating_mode)),
+        InfoFieldJson::Rating => Some(rating_summary(&photo.rating, model.settings())),
         InfoFieldJson::Batch => {
             let batches = model.batches().len();
             let size = model.current_batch().map_or(0, |batch| batch.count());
@@ -1367,7 +1384,11 @@ fn tier_line(counts: &HashMap<Tier, usize>) -> String {
 
 /// The current photo's rating, worded in the active mode: keep/not keep in Keep mode, stars in
 /// Stars mode. Flag and colour label ride along in both (todo.md §6.3).
-fn rating_summary(rating: &Rating, mode: RatingMode) -> String {
+/// The rating in words, as the current mode shows it: the same rule Finish uses to decide a
+/// keep, so a 5-star photo in Keep mode reads "keep" because Finish will keep it.
+fn rating_summary(rating: &Rating, settings: &GeneralSettings) -> String {
+    let mode = settings.rating_mode;
+    let rating = &display_rating_at(rating, mode, settings.keep_stars);
     let mut parts = Vec::new();
     if mode == RatingMode::KeepNotKeep {
         parts.push(String::from(if rating.keep { "keep" } else { "not keep" }));
@@ -1396,7 +1417,8 @@ struct Thumb {
     /// The photo's position inside its own batch, what `photo.select` takes.
     photo_index: usize,
     file_name: String,
-    rating: Rating,
+    /// What the cell says about the rating, in the current mode (see [`mark_label`]).
+    mark: String,
 }
 
 /// Moves the cursor to a photo that may live in another batch, in one registry step, so the
@@ -1638,7 +1660,7 @@ fn paint_grid_cell(
         .vertical(|cell_ui| {
             let response = cell_ui.add(button).on_hover_text(format!("grid: {}", cell.file_name));
             cell_ui.label(RichText::new(&cell.file_name).small().color(if selected { ACCENT } else { FOREGROUND }));
-            cell_ui.label(RichText::new(stars_label(&cell.rating)).small().weak());
+            cell_ui.label(RichText::new(cell.mark.as_str()).small().weak());
             response
         })
         .inner
@@ -1671,7 +1693,7 @@ fn paint_thumb(
         };
         let clicked = card.add(button).on_hover_text(format!("filmstrip: {}", thumb.file_name)).clicked();
         card.label(RichText::new(&thumb.file_name).small().color(if selected { ACCENT } else { FOREGROUND }));
-        card.label(RichText::new(stars_label(&thumb.rating)).small().weak());
+        card.label(RichText::new(thumb.mark.as_str()).small().weak());
         clicked
     })
     .inner
@@ -1741,11 +1763,17 @@ fn fit_to_max_side(pixels: &egui::ColorImage, max_side: usize) -> egui::ColorIma
 /// Stars the way v1 drew them under a strip frame; unrated reads as a dot, not an empty line.
 /// ASCII on purpose: egui's bundled fonts carry no U+2605, and the missing-glyph panic must
 /// never be one frame away. v1's vector stars come back with the theme assets leg.
-fn stars_label(rating: &Rating) -> String {
-    match rating.stars {
-        0 => String::from("·"),
-        stars => "*".repeat(stars as usize),
-    }
+/// A cell's short rating mark in the current mode: stars (or "keep") as Finish will read them,
+/// and the reject flag, which is the other thing a cull must see at a glance.
+fn mark_label(rating: &Rating, settings: &GeneralSettings) -> String {
+    let rating = display_rating_at(rating, settings.rating_mode, settings.keep_stars);
+    let main = match settings.rating_mode {
+        RatingMode::KeepNotKeep if rating.keep => String::from("keep"),
+        RatingMode::KeepNotKeep => String::from("·"),
+        RatingMode::Stars if rating.stars == 0 => String::from("·"),
+        RatingMode::Stars => "*".repeat(usize::from(rating.stars)),
+    };
+    if rating.flag == Flag::Reject { format!("{main}  rejected") } else { main }
 }
 
 fn file_name_of(rel_path: &str) -> String {
@@ -1921,10 +1949,27 @@ mod tests {
         assert_eq!(progress_line(0, 0, 0, 0), "no batch", "Welcome has no batch to name");
 
         let rated = Rating { stars: 4, flag: Flag::Pick, label: Some(ColorLabel::Red), ..Rating::default() };
-        assert_eq!(rating_summary(&rated, RatingMode::Stars), "4 stars · pick · Red");
-        assert_eq!(rating_summary(&Rating::default(), RatingMode::Stars), "unrated");
-        assert_eq!(rating_summary(&Rating { keep: true, ..Rating::default() }, RatingMode::KeepNotKeep), "keep");
-        assert_eq!(rating_summary(&Rating::default(), RatingMode::KeepNotKeep), "not keep");
+        let stars = GeneralSettings::default();
+        let keep = GeneralSettings { rating_mode: RatingMode::KeepNotKeep, ..GeneralSettings::default() };
+        assert_eq!(rating_summary(&rated, &stars), "4 stars · pick · Red");
+        assert_eq!(rating_summary(&Rating::default(), &stars), "unrated");
+        assert_eq!(rating_summary(&Rating { keep: true, ..Rating::default() }, &keep), "keep");
+        assert_eq!(rating_summary(&Rating::default(), &keep), "not keep");
+        // Finish keeps a photo at the keep threshold in Keep mode; the panel must say so.
+        assert_eq!(rating_summary(&Rating::stars(5), &keep), "keep");
+        // A keep made in Keep mode reads as one star in Stars mode, not as unrated.
+        assert_eq!(rating_summary(&Rating { keep: true, ..Rating::default() }, &stars), "1 star");
+    }
+
+    #[test]
+    fn a_cell_mark_shows_what_finish_will_do() {
+        let stars = GeneralSettings::default();
+        let keep = GeneralSettings { rating_mode: RatingMode::KeepNotKeep, ..GeneralSettings::default() };
+        assert_eq!(mark_label(&Rating::stars(3), &stars), "***");
+        assert_eq!(mark_label(&Rating::default(), &stars), "·");
+        assert_eq!(mark_label(&Rating::stars(5), &keep), "keep");
+        assert_eq!(mark_label(&Rating::stars(2), &keep), "·");
+        assert_eq!(mark_label(&Rating { flag: Flag::Reject, ..Rating::default() }, &stars), "·  rejected");
     }
 
     #[test]
