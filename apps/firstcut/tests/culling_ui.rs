@@ -326,7 +326,10 @@ fn the_finish_sheet_moves_the_shoot_and_undoes_it() {
     harness.get_by_label("Undo Finish").click();
     harness.run();
     assert_eq!(state.borrow().photos().len(), 3, "undo brings every file back");
-    assert_eq!(raws(&folder.join("_Not kept")), 0, "the moved RAWs are back in the shoot folder");
+    assert_eq!(raws(&folder), 3, "the moved RAWs are back in the shoot folder");
+    assert_eq!(raws(&folder.join("_Not kept")), 0);
+    assert!(folder.join("_Not kept").is_dir(), "a folder that was there before the run stays");
+    assert!(!folder.join("_Not kept").join(".firstcut-finished").exists(), "without the run's marker");
 
     harness.get_by_label("Done").click();
     harness.run();

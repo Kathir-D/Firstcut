@@ -1212,8 +1212,18 @@ pub fn tier_counts_at(snapshot: &SessionSnapshot, mode: RatingMode, keep_stars: 
 
 // ─────────────────────────────────────────────────────────── finish cull (todo.md §9.7)
 
-fn fs_write_marker(path: &Path) -> std::io::Result<()> {
-    std::fs::write(path, "Firstcut moved photos here in a Finish Cull run, so this folder is skipped when the shoot is scanned.\n")
+/// The marker's second line when the run made the folder: Undo Finish removes only such a
+/// folder, and only once the marker is all that is left in it. The line is on disk, so the rule
+/// holds after the app is quit and reopened.
+const MARKER_MADE_BY_RUN: &str = "Firstcut made this folder, so Undo Finish removes it when it is empty again.";
+
+fn fs_write_marker(path: &Path, made_by_run: bool) -> std::io::Result<()> {
+    let mut text = String::from("Firstcut moved photos here in a Finish Cull run, so this folder is skipped when the shoot is scanned.\n");
+    if made_by_run {
+        text.push_str(MARKER_MADE_BY_RUN);
+        text.push('\n');
+    }
+    std::fs::write(path, text)
 }
 
 /// What a Finish run did, for the report the app shows.
@@ -1264,6 +1274,8 @@ impl Session {
         self.writer.flush();
         let kept_names =
             if plan.ops.iter().any(|op| op.kind == firstcut_fileops::FileOpKind::WriteList) { self.kept_file_names()? } else { Vec::new() };
+        let new_folders: std::collections::BTreeSet<PathBuf> =
+            self.finish_folders(plan.ops.iter().filter_map(|op| op.to.as_deref())).into_iter().filter(|folder| !folder.exists()).collect();
         let executed = firstcut_fileops::execute_ops_with_list(&plan.ops, &kept_names);
         let finish_id = {
             let state = self.state();
@@ -1288,7 +1300,7 @@ impl Session {
             }
             finish_id
         };
-        self.mark_finish_folders(&executed);
+        self.mark_finish_folders(&executed, &new_folders);
         self.after_files_moved();
         Ok(FinishRun { finish_id, summary: firstcut_fileops::summarize(&executed), executed })
     }
@@ -1377,22 +1389,24 @@ impl Session {
 
     /// Marks the top-level folders Finish put files into *inside the shoot*, so a rescan does not
     /// find the photos it just moved and bring them back into the cull.
-    fn mark_finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp]) {
-        for folder in self.finish_folders(executed) {
+    fn mark_finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp], new_folders: &std::collections::BTreeSet<PathBuf>) {
+        for folder in self.finish_folders(Self::done_destinations(executed)) {
             let marker = folder.join(firstcut_meta::meta::FINISH_MARKER);
             if !marker.exists() {
-                let _ = fs_write_marker(&marker);
+                let _ = fs_write_marker(&marker, new_folders.contains(&folder));
             }
         }
     }
 
-    /// The top-level folders inside the shoot that a run's finished operations put files into.
-    fn finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp]) -> std::collections::BTreeSet<PathBuf> {
+    /// Where the operations that finished put their files.
+    fn done_destinations(executed: &[firstcut_fileops::ExecutedOp]) -> impl Iterator<Item = &str> {
+        executed.iter().filter(|op| op.is_done()).filter_map(|op| op.dst.as_deref())
+    }
+
+    /// The top-level folders inside the shoot that these destinations are in.
+    fn finish_folders<'a>(&self, destinations: impl Iterator<Item = &'a str>) -> std::collections::BTreeSet<PathBuf> {
         let mut folders = std::collections::BTreeSet::new();
-        for op in executed.iter().filter(|op| op.is_done()) {
-            let Some(dst) = op.dst.as_deref() else {
-                continue;
-            };
+        for dst in destinations {
             let Ok(relative) = Path::new(dst).strip_prefix(&self.folder) else {
                 continue;
             };
@@ -1405,17 +1419,22 @@ impl Session {
         folders
     }
 
-    /// After an undo, removes each Finish folder that holds nothing but its marker, so the shoot
-    /// looks as it did before the run. A folder with anything else in it, a file the user put
-    /// there or one undo could not move back, stays as it is.
+    /// After an undo, tidies each Finish folder that holds nothing but its marker, so the shoot
+    /// looks as it did before the run: the marker goes (a later scan reads the folder again), and
+    /// a folder the run made goes with it. A folder with anything else in it (a file the user
+    /// put there, a file undo could not move back) keeps its marker and stays.
     fn remove_emptied_finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp]) {
-        for folder in self.finish_folders(executed) {
+        for folder in self.finish_folders(Self::done_destinations(executed)) {
+            let marker = folder.join(firstcut_meta::meta::FINISH_MARKER);
             let Ok(entries) = fs::read_dir(&folder) else {
                 continue;
             };
             let names: Vec<_> = entries.filter_map(|entry| entry.ok().map(|entry| entry.file_name())).collect();
-            if names.len() == 1 && names.iter().all(|name| name == firstcut_meta::meta::FINISH_MARKER) {
-                let _ = fs::remove_file(folder.join(firstcut_meta::meta::FINISH_MARKER));
+            if names.len() != 1 || names.iter().any(|name| name != firstcut_meta::meta::FINISH_MARKER) {
+                continue;
+            }
+            let made_by_run = fs::read_to_string(&marker).is_ok_and(|text| text.lines().any(|line| line == MARKER_MADE_BY_RUN));
+            if fs::remove_file(&marker).is_ok() && made_by_run {
                 let _ = fs::remove_dir(&folder);
             }
         }
@@ -2314,6 +2333,18 @@ mod tests {
         fs::write(folder.path().join("_Not kept").join("notes.txt"), "mine").unwrap();
         assert!(session.undo_finish().unwrap().summary.is_clean());
         assert!(folder.path().join("_Not kept").join("notes.txt").exists());
+        assert_eq!(names(folder.path()).len(), 6);
+
+        // A folder that was there before the run stays, even when undo leaves it empty.
+        let before = folder.path().join("Rejects");
+        fs::create_dir(&before).unwrap();
+        let options =
+            firstcut_fileops::FinishOptions { unkept: firstcut_fileops::UnkeptAction::MoveToSubfolder("Rejects".to_string()), ..Default::default() };
+        let run = session.execute_finish(&session.plan_finish(&options).unwrap()).unwrap();
+        assert!(run.summary.is_clean(), "{:?}", run.summary.failed);
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert!(before.is_dir(), "the user's own folder is not removed");
+        assert!(!before.join(firstcut_meta::meta::FINISH_MARKER).exists(), "but its marker is, so a scan reads it again");
         assert_eq!(names(folder.path()).len(), 6);
     }
 
