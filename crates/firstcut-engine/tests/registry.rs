@@ -320,6 +320,19 @@ fn photo_goto_moves_inside_and_outside_bounds_stay() {
 }
 
 #[test]
+fn photo_select_lands_in_another_batch_in_one_step() {
+    let fixtures = Shoot::with_bursts();
+    let mut model = fixtures.open();
+    let ok = dispatch(&mut model, "photo.select", &json!({ "batch": 1, "index": 1 })).unwrap();
+    assert_eq!(ok.get("moved"), Some(&json!(true)));
+    assert_eq!((model.current_batch_index(), model.current_photo_index()), (1, 1));
+    let out = dispatch(&mut model, "photo.select", &json!({ "batch": 5, "index": 0 })).unwrap();
+    assert_eq!(out.get("moved"), Some(&json!(false)), "outside the shoot does not move");
+    let error = dispatch(&mut model, "photo.select", &json!({ "index": 0 })).expect_err("the batch parameter is required");
+    assert!(error.contains("batch"), "{error}");
+}
+
+#[test]
 fn file_open_path_is_required() {
     let mut model = Model::new();
     let error = dispatch(&mut model, "file.open", &json!({})).expect_err("the path parameter is required");

@@ -35,6 +35,11 @@ pub const REGISTRY: &[CommandDef] = &[
     CommandDef { id: "photo.previous", description: "Cursor one photo back (arrows rule at batch edges)", params: &[] },
     CommandDef { id: "photo.next", description: "Cursor one photo forward (arrows rule at batch edges)", params: &[] },
     CommandDef { id: "photo.goto", description: "Cursor to a photo inside the current batch", params: &[("index", "uint (0 .. batch size)")] },
+    CommandDef {
+        id: "photo.select",
+        description: "Cursor to any photo in the shoot in one step (the batches between stay unvisited)",
+        params: &[("batch", "uint (0 .. batch count)"), ("index", "uint (0 .. batch size)")],
+    },
     CommandDef { id: "batch.previous", description: "Enter the batch before the current one", params: &[] },
     CommandDef { id: "batch.next", description: "Enter the batch after the current one", params: &[] },
     CommandDef {
@@ -137,6 +142,11 @@ fn dispatch_inner(model: &mut Model, id: &str, params: &Value) -> Result<Value, 
         "photo.goto" => {
             let index = uint_param(params, "index")?;
             navigate(model, |m| m.go_to_photo(index as usize))
+        }
+        "photo.select" => {
+            let batch = uint_param(params, "batch")?;
+            let index = uint_param(params, "index")?;
+            navigate(model, |m| m.select_photo(batch as usize, index as usize))
         }
         "batch.previous" => navigate(model, |m| m.move_batch(-1)),
         "batch.next" => navigate(model, |m| m.move_batch(1)),

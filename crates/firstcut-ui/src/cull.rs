@@ -1331,24 +1331,16 @@ fn rating_summary(rating: &Rating, mode: RatingMode) -> String {
 struct Thumb {
     id: u64,
     batch_index: usize,
-    /// The photo's position inside its own batch, what `photo.goto` takes.
+    /// The photo's position inside its own batch, what `photo.select` takes.
     photo_index: usize,
     file_name: String,
     rating: Rating,
 }
 
-/// Moves the cursor to a photo that may live in another batch: landing in another batch walks
-/// batch by batch (each entry lands where the entering rule says), then `photo.goto` steps to the
-/// exact photo inside that batch. The guard turns a misplaced click into a stopped walk, never a
-/// hang.
+/// Moves the cursor to a photo that may live in another batch, in one registry step, so the
+/// batches between are not marked visited.
 fn select_photo(model: &mut Model, batch_index: usize, photo_index: usize) {
-    let mut walked = 0;
-    while model.current_batch_index() != batch_index && walked < 96 {
-        let direction = if batch_index > model.current_batch_index() { "forward" } else { "back" };
-        let _ = dispatch(model, "batch.jump", &json!({ "direction": direction }));
-        walked += 1;
-    }
-    let _ = dispatch(model, "photo.goto", &json!({ "index": photo_index }));
+    let _ = dispatch(model, "photo.select", &json!({ "batch": batch_index, "index": photo_index }));
 }
 
 /// The screen-state commands the keymap may bind. They live in the UI because the engine has no

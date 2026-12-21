@@ -1007,6 +1007,31 @@ impl Model {
         self.set_current_photo(index);
     }
 
+    /// Puts the cursor on one photo anywhere in the shoot, in one step: a filmstrip click far
+    /// away must not walk batch by batch, because each step marks a batch visited that the user
+    /// never looked at. A position outside the shoot leaves the cursor where it is.
+    pub fn select_photo(&mut self, batch_index: usize, photo_index: usize) {
+        if !self.can_act() {
+            return;
+        }
+        if batch_index == self.current_batch_index {
+            self.set_current_photo(photo_index);
+            return;
+        }
+        let Some(batch) = self.batches.get(batch_index).cloned() else { return };
+        if photo_index >= batch.count() {
+            return;
+        }
+        self.current_batch_index = batch_index;
+        self.current_photo_index = photo_index;
+        self.mark_current_batch_visited();
+        self.push_cursor(&batch);
+        // Leaving a batch flushes the debounced XMP queue, the same as a batch step.
+        if let Some(session) = self.session.as_ref() {
+            session.flush();
+        }
+    }
+
     /// Steps past the current photo whatever the arrows-at-edges setting says. Auto-advance and
     /// ⇧1…⇧5 both exist so you never have to stop mid-burst, and every burst ends at the edge, so
     /// crossing into the next batch is the useful behaviour (app-model.md `advance`).
@@ -1963,6 +1988,28 @@ mod tests {
         model.go_to_photo(1);
         assert_eq!(model.focus_sequence(2, 1), ids[1..5].to_vec(), "two behind, the cursor, one ahead, over both edges");
         assert_eq!(model.focus_sequence(10, 10), ids, "clamped to the shoot");
+    }
+
+    /// A click far along the filmstrip lands in one step: the batches between stay unvisited,
+    /// and a position outside the shoot does not move the cursor.
+    #[test]
+    fn selecting_a_photo_far_away_marks_only_its_own_batch_visited() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(6);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        let ids: Vec<PhotoId> = model.photos().iter().map(|photo| photo.meta.id).collect();
+        let batch = |index: u32, photos: &[PhotoId]| Batch { id: batch_id(photos[0]), index, photo_ids: photos.to_vec(), provisional: true };
+        model.pending_batches.lock().unwrap().push(vec![batch(0, &ids[0..2]), batch(1, &ids[2..4]), batch(2, &ids[4..6])]);
+        model.drain_session_messages();
+        model.select_photo(2, 1);
+        assert_eq!((model.current_batch_index(), model.current_photo_index()), (2, 1));
+        assert_eq!(model.current_photo_id(), Some(ids[5]));
+        let visited: Vec<bool> = model.batches().iter().map(|batch| batch.visited).collect();
+        assert_eq!(visited, vec![true, false, true], "the batch between was never shown");
+        model.select_photo(1, 9);
+        model.select_photo(7, 0);
+        assert_eq!((model.current_batch_index(), model.current_photo_index()), (2, 1), "outside the shoot stays");
     }
 
     /// A re-batch queued from the batcher's thread must wake the window: egui paints only on
