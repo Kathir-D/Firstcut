@@ -44,6 +44,7 @@
     { "command": "overlay.clipping", "key": "j", "modifiers": [] },
     { "command": "overlay.af", "key": "a", "modifiers": [] },
     { "command": "hud.toggle", "key": "h", "modifiers": [] },
+    { "command": "zoom.toggle", "key": "z", "modifiers": [] },
 
     { "command": "edit.undo", "key": "z", "modifiers": ["command"] },
     { "command": "edit.redo", "key": "z", "modifiers": ["command", "shift"] },

@@ -622,3 +622,27 @@ fn the_info_panel_shows_only_the_fields_the_user_chose() {
     assert!(harness.query_by_label("Dimensions").is_none(), "a field turned off is not shown");
     assert!(harness.query_by_label("HISTOGRAM").is_none(), "the histogram turned off is not drawn");
 }
+
+/// Z is the keyboard's click-zoom: fit to 1:1 at the pane's centre, and back.
+#[test]
+fn z_zooms_the_loupe_to_one_to_one_and_back() {
+    let (_sessions, _folder, model) = shoot();
+    let bank = bank(&model, &[(160, 32, 32)]);
+    let state = std::cell::RefCell::new(model);
+    let screen = std::cell::RefCell::new(CullScreen::new());
+    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+        let mut model = state.borrow_mut();
+        let current = model.current_photo_id().and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        screen.borrow_mut().show(ui, &mut model, &images);
+    });
+    harness.run();
+    assert!(!screen.borrow().is_zoomed());
+    harness.key_press(egui::Key::Z);
+    harness.run();
+    // A 6000-pixel sensor in a pane about 1150 points wide: 1:1 is several times the fit.
+    assert!(screen.borrow().zoom() > 2.0, "Z zoomed to 1:1, got {}", screen.borrow().zoom());
+    harness.key_press(egui::Key::Z);
+    harness.run();
+    assert!(!screen.borrow().is_zoomed(), "Z again returns to fit");
+}

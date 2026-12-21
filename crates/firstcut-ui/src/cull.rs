@@ -74,6 +74,8 @@ pub struct CullScreen {
     zoom: f32,
     /// The loupe's pan while zoomed in; the pane centres the photo at rest.
     pan: Vec2,
+    /// Z asked for 1:1 at the pane's centre; the loupe knows the fit, so it applies it.
+    zoom_to_native: bool,
     /// The viewer's backing size from the last frame, in physical pixels — the display tier's
     /// decode target. Zero until the pane has been laid out.
     viewport_pixels: Vec2,
@@ -136,6 +138,7 @@ impl CullScreen {
             texture_order: VecDeque::new(),
             zoom: 1.0,
             pan: Vec2::ZERO,
+            zoom_to_native: false,
             viewport_pixels: Vec2::ZERO,
             hud_visible: true,
             info_visible: false,
@@ -1157,6 +1160,13 @@ impl CullScreen {
             let texture = load_texture(&mut self.textures, panel.ctx(), id.0, pixels);
             let image_size = vec2(pixels.width() as f32, pixels.height() as f32);
             let fit = fit_into(available.size(), image_size);
+            if std::mem::take(&mut self.zoom_to_native) {
+                let sensor_edge = model.current_photo().map_or(0, |photo| photo.meta.width.max(photo.meta.height));
+                if let Some(target) = native_zoom(sensor_edge, fit.x.max(fit.y), panel.ctx().pixels_per_point()) {
+                    self.pan = zoom_anchor(self.pan, Vec2::ZERO, self.zoom, target);
+                    self.zoom = target;
+                }
+            }
             let display = fit * self.zoom;
             let rect = egui::Rect::from_center_size(available.center() + self.pan, display);
 
@@ -1212,6 +1222,14 @@ impl CullScreen {
             if scroll != 0.0 {
                 self.zoom *= 1.0 - scroll / 1_500.0;
                 self.zoom = self.zoom.clamp(0.2, 12.0);
+            }
+            // A trackpad pinch (and Ctrl + scroll) zooms about the pointer.
+            let pinch = panel.ctx().input(|input| input.zoom_delta());
+            if (pinch - 1.0).abs() > f32::EPSILON {
+                let target = (self.zoom * pinch).clamp(0.2, 12.0);
+                let at = panel.ctx().input(|input| input.pointer.hover_pos()).unwrap_or(available.center());
+                self.pan = zoom_anchor(self.pan, at - available.center(), self.zoom, target);
+                self.zoom = target;
             }
 
             if self.hud_visible {
@@ -1438,6 +1456,7 @@ pub(crate) const VIEW_COMMANDS: &[(&str, &str)] = &[
     ("overlay.clipping", "Show or hide the clipping overlay"),
     ("overlay.af", "Show or hide the AF point overlay"),
     ("hud.toggle", "Show or hide the progress HUD"),
+    ("zoom.toggle", "Zoom between fit and 1:1"),
     ("zoom.lock.toggle", "Keep the loupe's pixels while stepping"),
     ("settings.open", "Open Settings"),
     ("app.fullScreen", "Toggle full screen"),
@@ -1594,6 +1613,14 @@ fn perform(cull: &mut CullScreen, ctx: &egui::Context, model: &mut Model, bindin
             cull.af_overlay = Some(!current);
         }
         "hud.toggle" => cull.hud_visible = !cull.hud_visible,
+        "zoom.toggle" => {
+            if cull.zoom > 1.01 {
+                cull.zoom = 1.0;
+                cull.pan = Vec2::ZERO;
+            } else {
+                cull.zoom_to_native = true;
+            }
+        }
         "zoom.lock.toggle" => {
             let mut viewer = model.viewer_settings();
             viewer.zoom_lock = !viewer.zoom_lock;
