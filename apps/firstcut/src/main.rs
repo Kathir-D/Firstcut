@@ -164,6 +164,43 @@ struct Shell {
     /// The rescan running on its own thread, and the session it reads. The window keeps
     /// painting meanwhile: a scan of 900 RAW files is a fifth of a second.
     rescan_job: Option<RescanJob>,
+    /// `FIRSTCUT_TRACE=<file>`: one JSON line per painted frame, for the navigation stress test.
+    trace: Option<FrameTrace>,
+}
+
+/// The per-frame record the stress test reads (`scripts/stress/analyze.py`): when the frame
+/// ran, how long the window thread spent on it, which photo the loupe showed and which tier of
+/// pixels it had for it. It only observes; nothing it records feeds back into the app.
+struct FrameTrace {
+    out: std::io::BufWriter<std::fs::File>,
+    start: Instant,
+    last: Option<Instant>,
+}
+
+impl FrameTrace {
+    fn from_env() -> Option<Self> {
+        let path = std::env::var_os("FIRSTCUT_TRACE")?;
+        match std::fs::File::create(&path) {
+            Ok(file) => Some(Self { out: std::io::BufWriter::new(file), start: Instant::now(), last: None }),
+            Err(err) => {
+                eprintln!("firstcut: FIRSTCUT_TRACE: {err}");
+                None
+            }
+        }
+    }
+
+    fn record(&mut self, began: Instant, line: serde_json::Value) {
+        use std::io::Write;
+        let gap = self.last.map_or(0.0, |last| began.duration_since(last).as_secs_f64() * 1000.0);
+        self.last = Some(began);
+        let mut line = line;
+        if let Some(fields) = line.as_object_mut() {
+            fields.insert("t".to_string(), json!(began.duration_since(self.start).as_secs_f64() * 1000.0));
+            fields.insert("gap".to_string(), json!(gap));
+            fields.insert("cpu".to_string(), json!(began.elapsed().as_secs_f64() * 1000.0));
+        }
+        let _ = writeln!(self.out, "{line}");
+    }
 }
 
 /// A rescan on its own thread: the session it reads, and where its result arrives.
@@ -216,6 +253,7 @@ impl Shell {
             open_job: None,
             change_seen: None,
             rescan_job: None,
+            trace: FrameTrace::from_env(),
         };
         // The Welcome screen lists the shoots already in this sessions directory; a folder
         // argument still wins and opens immediately.
@@ -376,6 +414,8 @@ impl Shell {
 
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let began = Instant::now();
+        let keys = ui.ctx().input(|input| input.events.iter().filter(|event| matches!(event, egui::Event::Key { pressed: true, .. })).count());
         if !self.wake_noticed {
             self.wake_noticed = true;
             if let Ok(mut wake) = self.wake_slot.lock() {
@@ -411,6 +451,7 @@ impl eframe::App for Shell {
         let (viewport_width, viewport_height) = self.screen.viewport_size();
         let viewport = Viewport::new(viewport_width, viewport_height);
         let zoomed = self.screen.is_zoomed();
+        let pump_began = Instant::now();
         if self.bank.pump(&mut self.model, viewport, zoomed, self.screen.zoom()) {
             ui.ctx().request_repaint();
         }
@@ -423,6 +464,7 @@ impl eframe::App for Shell {
         }
         // Visual signatures may have re-cut unvisited batches; take the latest snapshot before the
         // screen paints so the strip never shows boundaries the session has already moved.
+        let pump_ms = pump_began.elapsed().as_secs_f64() * 1000.0;
         self.model.drain_session_messages();
 
         let current_id = self.model.current_photo_id();
@@ -433,7 +475,9 @@ impl eframe::App for Shell {
             histogram: current_frame.as_ref().and_then(BestFrame::histogram),
             display: &self.bank.displays,
         };
+        let show_began = Instant::now();
         self.screen.show(ui, &mut self.model, &images);
+        let show_ms = show_began.elapsed().as_secs_f64() * 1000.0;
         // Browse… asks for the platform picker. `rfd` is the app's dependency, not the UI's:
         // on macOS this is the NSOpenPanel that also carries the document-folder permission.
         if self.screen.take_browse_request()
@@ -447,6 +491,23 @@ impl eframe::App for Shell {
         }
 
         self.frames_painted += 1;
+        if let Some(trace) = self.trace.as_mut() {
+            let tier = current_id.map_or("none", |id| self.bank.painted_tier(id));
+            trace.record(
+                began,
+                json!({
+                    "keys": keys,
+                    "photo": current_id.map(|id| id.0.to_string()),
+                    "batch": self.model.current_batch_index(),
+                    "index": self.model.current_photo_index(),
+                    "tier": tier,
+                    "phase": format!("{:?}", self.model.phase()),
+                    "inflight": self.bank.pipeline.in_flight(),
+                    "pump": pump_ms,
+                    "show": show_ms,
+                }),
+            );
+        }
         // `--smoke`: prove the window exists and paints, then close cleanly.
         if self.smoke && self.frames_painted >= 5 {
             if !self.smoke_logged {
@@ -461,6 +522,10 @@ impl eframe::App for Shell {
     /// §4.2: "flush on quit"). A rating in the last second before closing must not be lost.
     fn on_exit(&mut self) {
         self.model.close_session();
+        if let Some(trace) = self.trace.as_mut() {
+            use std::io::Write;
+            let _ = trace.out.flush();
+        }
     }
 }
 
@@ -798,6 +863,21 @@ impl DecodeBank {
                 break;
             }
             self.next_worker = self.next_worker.wrapping_add(1);
+        }
+    }
+
+    /// Which tier [`DecodeBank::frame`] would paint for `id`, for the frame trace.
+    fn painted_tier(&self, id: PhotoId) -> &'static str {
+        if self.pipeline.contains(id, Tier::ExactRaw) {
+            "exact"
+        } else if self.pipeline.contains(id, Tier::Display) {
+            "display"
+        } else if self.previews.contains_key(&id.0) {
+            "preview"
+        } else if self.thumbnails.contains_key(&id.0) {
+            "thumbnail"
+        } else {
+            "none"
         }
     }
 
