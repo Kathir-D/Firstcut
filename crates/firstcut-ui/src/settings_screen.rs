@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use egui::{Color32, RichText};
 use firstcut_engine::model::Model;
 use firstcut_engine::registry::REGISTRY;
-use firstcut_engine::settings::{InfoFieldJson, KeepMappingJson, MetadataJson, PerformanceJson, XmpWriteModeJson};
+use firstcut_engine::settings::{InfoFieldJson, KeepMappingJson, MetadataJson, PerformanceJson};
 use firstcut_types::RatingMode;
 
 use crate::cull::{VIEW_COMMANDS, chord_from_event, command_description};
@@ -484,21 +484,13 @@ fn metadata_tab(body: &mut egui::Ui, model: &mut Model) {
         }
     });
 
-    body.horizontal(|row| {
-        row.label("Existing sidecar");
-        if row.radio(metadata.xmp_write_mode == XmpWriteModeJson::Merge, "Merge into it").clicked() {
-            metadata.xmp_write_mode = XmpWriteModeJson::Merge;
-            changed = true;
-        }
-        if row.radio(metadata.xmp_write_mode == XmpWriteModeJson::Overwrite, "Overwrite it").clicked() {
-            metadata.xmp_write_mode = XmpWriteModeJson::Overwrite;
-            changed = true;
-        }
-    });
-
-    section(body, "DNG");
-    changed |= body.checkbox(&mut metadata.write_ratings_into_dng, "Write ratings into DNG originals (modifies the original file)").changed();
-    body.label(RichText::new("Off by default. Originals are otherwise never opened for writing.").small().weak());
+    // v1 offered "Overwrite" and DNG writes. v2 does neither: an existing sidecar is always
+    // merged (Lightroom's and other tools' fields stay), and originals are never opened for
+    // writing. The saved values stay in settings.json for v1; no control here pretends to set
+    // them.
+    body.label(RichText::new("An existing sidecar is merged: Firstcut changes only its own rating, label and pick fields.").small().weak());
+    section(body, "ORIGINALS");
+    body.label(RichText::new("Original files are never opened for writing, DNG included.").small().weak());
 
     if changed {
         model.set_metadata_settings(metadata);
@@ -514,8 +506,11 @@ fn performance_tab(body: &mut egui::Ui, model: &mut Model) {
         body.add(egui::Slider::new(&mut performance.memory_budget_fraction, 0.1..=0.9).text("Decode budget (share of physical RAM)")).changed();
 
     section(body, "DECODE");
-    changed |= body.add(egui::Slider::new(&mut performance.look_ahead_batches, 0..=6).text("Batches decoded ahead")).changed();
-    changed |= body.add(egui::Slider::new(&mut performance.thumbnail_pixels, 128..=1024).step_by(64.0).text("Filmstrip thumbnail pixels")).changed();
+    // Look-ahead and thumbnail size are measured constants in the pipeline, not settings: the
+    // prefetch follows capture order across batch edges in the direction of travel.
+    body.label(
+        RichText::new("Look-ahead is automatic: previews follow capture order across batches, further in the direction you move.").small().weak(),
+    );
     changed |= body.add(egui::Slider::new(&mut performance.decode_threads, 0..=16).text("Decode threads (0 = auto, up to 8)")).changed();
     changed |= body.checkbox(&mut performance.debug_hud, "Debug HUD (frame timings and memory)").changed();
     body.label(RichText::new("The decode bank takes a new budget the next time a shoot opens.").small().weak());
