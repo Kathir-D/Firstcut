@@ -528,7 +528,9 @@ impl eframe::App for Shell {
         let work_ms = began.elapsed().as_secs_f64() * 1000.0;
         self.hud.record(began, work_ms);
         if self.model.performance_settings().debug_hud {
-            self.hud.show(ui.ctx(), &self.bank, current_tier);
+            // Left of the Info panel when it is open (280 points wide), never over it.
+            let right = if self.screen.info_visible() { 280.0 } else { 0.0 };
+            self.hud.show(ui.ctx(), &self.bank, current_tier, right);
         }
 
         self.frames_painted += 1;
@@ -726,7 +728,7 @@ impl DebugHud {
         self.rss
     }
 
-    fn show(&mut self, ctx: &egui::Context, bank: &DecodeBank, tier: &str) {
+    fn show(&mut self, ctx: &egui::Context, bank: &DecodeBank, tier: &str, right_inset: f32) {
         let megabytes = |bytes: usize| bytes as f64 / 1_048_576.0;
         let lines = [
             format!("frame   p50 {:5.1}  max {:5.1} ms", percentile(&self.gaps, 0.5), percentile(&self.gaps, 1.0)),
@@ -744,16 +746,16 @@ impl DebugHud {
                 None => String::from("memory  unknown"),
             },
         ];
-        egui::Area::new(egui::Id::unique("debug-hud")).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 84.0)).show(
-            ctx,
-            |area| {
+        egui::Area::new(egui::Id::unique("debug-hud"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0 - right_inset, 84.0))
+            .show(ctx, |area| {
                 egui::Frame::new().fill(egui::Color32::from_black_alpha(200)).corner_radius(6.0).inner_margin(8.0).show(area, |frame| {
                     for line in lines {
                         frame.label(egui::RichText::new(line).monospace().size(11.0).color(egui::Color32::from_gray(220)));
                     }
                 });
-            },
-        );
+            });
     }
 }
 

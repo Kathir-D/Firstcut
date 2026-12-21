@@ -175,6 +175,12 @@ impl CullScreen {
         (physical(self.viewport_pixels.x), physical(self.viewport_pixels.y))
     }
 
+    /// Whether the Info panel is open on the right, so the app can keep its own overlays
+    /// (the Debug HUD) off it.
+    pub fn info_visible(&self) -> bool {
+        self.info_visible
+    }
+
     /// Whether the loupe is showing pixels beyond fit-to-pane (the 1:1 tier).
     pub fn is_zoomed(&self) -> bool {
         self.zoom > 1.01
@@ -1030,29 +1036,36 @@ impl CullScreen {
                 panel.label(RichText::new(file_name_of(&photo.meta.rel_path)).strong().color(FOREGROUND));
                 panel.add_space(6.0);
             }
-            // A fixed label column and a one-line value: a long value (a folder path) is cut
-            // with "…" and shown whole on hover, so it never pushes the panel wider.
-            for field in &fields {
-                if matches!(field, InfoFieldJson::FileName | InfoFieldJson::Histogram) {
-                    continue;
-                }
-                let Some(value) = info_value(*field, photo, model) else { continue };
-                panel.horizontal(|row| {
-                    let label = RichText::new(crate::settings_screen::field_label(*field)).small().weak();
-                    row.allocate_ui_with_layout(vec2(96.0, 14.0), egui::Layout::left_to_right(egui::Align::Center), |cell| {
-                        cell.set_min_width(96.0);
-                        cell.add(egui::Label::new(label).truncate());
-                    });
-                    let color = if *field == InfoFieldJson::Rating { ACCENT } else { FOREGROUND };
-                    row.add(egui::Label::new(RichText::new(value).small().color(color)).truncate());
-                });
-            }
+            // The histogram first: it is what a cull checks on every frame, and a short screen
+            // must not push it off the bottom. The rows below scroll.
             if fields.contains(&InfoFieldJson::Histogram) {
-                panel.add_space(12.0);
                 panel.label(RichText::new("HISTOGRAM").small().weak());
                 draw_histogram(panel, histogram);
+                panel.add_space(10.0);
             }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(panel, |panel| Self::info_rows(panel, model, photo, &fields));
         });
+    }
+
+    /// One labelled row per chosen field: a fixed label column and a one-line value. A long
+    /// value (a folder path) is cut with "…" and shown whole on hover, so it never pushes the
+    /// panel wider.
+    fn info_rows(panel: &mut egui::Ui, model: &Model, photo: &firstcut_engine::model::PhotoVm, fields: &[InfoFieldJson]) {
+        for field in fields {
+            if matches!(field, InfoFieldJson::FileName | InfoFieldJson::Histogram) {
+                continue;
+            }
+            let Some(value) = info_value(*field, photo, model) else { continue };
+            panel.horizontal(|row| {
+                let label = RichText::new(crate::settings_screen::field_label(*field)).small().weak();
+                row.allocate_ui_with_layout(vec2(96.0, 14.0), egui::Layout::left_to_right(egui::Align::Center), |cell| {
+                    cell.set_min_width(96.0);
+                    cell.add(egui::Label::new(label).truncate());
+                });
+                let color = if *field == InfoFieldJson::Rating { ACCENT } else { FOREGROUND };
+                row.add(egui::Label::new(RichText::new(value).small().color(color)).truncate());
+            });
+        }
     }
 
     // ---- filmstrip ------------------------------------------------------------------------
