@@ -32,6 +32,19 @@ sweep (§4.5) is enforced across the workspace.
   RGBA buffer is 4-byte aligned and becomes egui's `Color32` without a conversion pass, and
   fitted textures share the decoder's `Arc`; at 3240×2160 that keeps a 4.1 ms conversion
   and a 0.6 ms copy off the paint thread per frame. The texture cache is bounded at 768 MB.
+- A fresh-open stress test (`scripts/stress/run.sh`, `FIRSTCUT_TRACE`) and the fixes it
+  found: re-batch and rescan off the window thread, prefetch across batch edges in the
+  direction of travel, a virtualized filmstrip, one-step jumps to a clicked photo in another
+  batch. Cold and full screen, all four test shoots show 900/900 photos sharp on first paint,
+  a held 30 Hz tap loses 0 of 600 keys, and key-to-screen p99 is 35 ms.
+- A photo that cannot decode says so, with the reason. The decode cache is sized from the
+  machine's RAM. Session data lives in each platform's data folder.
+- Moves and copies never replace or delete another file, and free space is checked per
+  volume. Undo Finish removes a folder that the run made and that undo emptied.
+- The Info panel shows the fields chosen in Settings, histogram first. A Debug HUD shows
+  frame times, the decode queue, the cache and memory. Cells show ratings as Finish reads
+  them and mark rejects. Z and a trackpad pinch zoom to 1:1.
+- Windows: the release app has no console window and the exe is signed before it is zipped.
 - Native folder picker via `rfd`, including camera-card roots with multiple rolls asking
   “Choose a Shoot”.
 - `cargo xtask package`: macOS `.app` + zip + cask stamp, Windows zip, Linux AppImage + `.deb`,

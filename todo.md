@@ -187,11 +187,68 @@ below is struck through where finished, and what remains is either in [§0.2](#0
 
 ### 0.5 Handoff: where the last session stopped
 
-> **As of 2026-10-24 (v2).** The `v2` branch is the pure-Rust rewrite;
+> **As of 2026-12-21 (v2).** The `v2` branch is the pure-Rust rewrite;
 > **`docs/v2-plan.md` is its contract**, `docs/parity-checklist.md` is the merge-gate record,
 > and agent rules live in `AGENTS.md`. The draft PR is
 > https://github.com/Kathir-D/Firstcut/pull/6 (`v2` → `main`); it stays a draft until the
 > owner moves it, and agents never merge.
+>
+> **2026-12-21 update — a fresh-open stress test, and what it fixed.** 26 commits,
+> `111b2f8`…`9a18a5b`. The goal was to prove a cold, fresh open goes through real CR3 shoots
+> at speed with no lag and no frame that fails to load. `scripts/stress/run.sh` launches the
+> app with a temp `HOME`, purges the file cache, goes full screen and drives it with a compiled
+> key helper; `FIRSTCUT_TRACE` logs every frame. The first run found real faults: window-thread
+> p99 **34 ms**, **16/600** keys lost in a held 30 Hz tap, and **17** blank first paints on
+> batch jumps. Fixes, in order:
+>
+> - Saved settings now reach every opened session; the cursor stays on its photo after a
+>   re-batch (`111b2f8`). Rescans run only for photo changes, after the folder is quiet, off
+>   the window thread (`d33899a`). Re-batching is off the window thread too, and background
+>   work wakes the window (`bc49bc5`).
+> - Prefetch follows capture order across batch edges in the direction of travel (`12fad8e`).
+> - The filmstrip draws only its visible cells and follows the cursor (`91cf589`). A click on a
+>   photo in another batch is one `photo.select` dispatch (`36c718e`).
+> - A photo that cannot decode shows "Could not open this photo" and the reason, not a spinner
+>   for ever (`5773e55`).
+> - Fileops never replaces or deletes another file in a move or copy: the move claims the name
+>   with a hard link, the copy creates its target with `create_new`, and free space is checked
+>   per volume (`4b4f7d2`, checked on a real exFAT RAM disk). Undo removes a Finish folder it
+>   emptied (`9a18a5b`).
+> - Session data lives in each platform's data folder (`6dc121f`). The decode cache is a share
+>   of the machine's real RAM through `sysinfo` (`ef042ac`). Windows: the HEIF size passes as
+>   `0`, not an Int32 overflow (`b37aeb9`); the release exe has no console (`891e7dc`); the exe
+>   is signed before it is zipped (`a4fd094`).
+> - UI: the Info panel shows the fields the user chose, with the histogram at the top
+>   (`ad67ca6`, `feeffb7`); a Debug HUD (Settings → Performance) shows frame and window
+>   times, the decode queue, the cache and RSS (`90b2e33`, `ec7aa09`); every cell shows the
+>   rating as Finish reads it and marks rejects (`a11de49`); Z and a trackpad pinch zoom
+>   (`e4b653c`); the Open Folder field takes typing at once (`9203165`); settings that change
+>   nothing are gone from the screen, and their values stay in `settings.json` (`47ef06d`).
+>
+> **Measured after the fixes** (M1 Pro, 2560×1440 at 2×, full screen, cold cache, fresh
+> `HOME`): all four shoots **900/900** photos sharp on first paint, **0** blank; a held 30 Hz
+> tap **600/600** with **0** keys lost; jumps **150/150**. Game3KC both ways: frame-gap p99
+> **17.7 ms**, window thread p50 **0.4** / p99 **1.5** / max **4.2 ms**, key-to-screen p50
+> **27.6** / p99 **35.0** / max **40.8 ms**, ready to cull **576 ms**, RSS max **2.7 GB**.
+> Demo take: Return to the first sharp pixels **487 ms**, 399 photos visited and all first
+> painted at the display tier, window thread p99 **3.4 ms**.
+>
+> **Checks:** `cargo xtask ci --summary-md` and `cargo xtask smoke` pass; the real-photo run
+> (`FIRSTCUT_ALLOW_PHOTO_TESTS=1 ... -- --include-ignored`) is **615 passed, 0 failed, 0
+> ignored**; `cargo xtask package` builds the macOS zip and the unzipped app passes
+> `--smoke`; 3-OS CI is green at `feeffb7`. Finish then Undo on a copy of 20 Game4VRE CR3s
+> (subfolder for not kept, move for kept) moved 22 files and put all 22 back, with every CR3
+> hash the same and no folder left behind.
+>
+> **Left for the owner:** the merge, tags and releases; the six calls in
+> `docs/v2-decisions.html`; the Windows owner checks. A screen recording of the demo is on the
+> owner's machine at `~/Downloads/firstcut-v2-demo.mp4`. It is not in the PR because the repo
+> is public and the photos show people. Two macOS privacy prompts are open on that machine and
+> were not answered by an agent: a T3 Code screen-access request and an osascript Screen
+> Recording request.
+>
+> **Open, small:** `Pipeline::shed_to_focus` has no caller; the first key after a long idle is
+> slower than the rest; the strip has no keep-mode ring.
 >
 > **2026-10-24 update — the 20 Hz held arrow.** `86e2640` keeps the sharp display ahead
 > of a 20 Hz hold: the display tier is prefetched **32 ahead/12 behind** inside the current
