@@ -194,7 +194,7 @@ below is struck through where finished, and what remains is either in [§0.2](#0
 > owner moves it, and agents never merge.
 >
 > **2026-12-21 update — a fresh-open stress test, and what it fixed.** 26 commits,
-> `111b2f8`…`9a18a5b`. The goal was to prove a cold, fresh open goes through real CR3 shoots
+> `111b2f8`…`80eeec5`. The goal was to prove a cold, fresh open goes through real CR3 shoots
 > at speed with no lag and no frame that fails to load. `scripts/stress/run.sh` launches the
 > app with a temp `HOME`, purges the file cache, goes full screen and drives it with a compiled
 > key helper; `FIRSTCUT_TRACE` logs every frame. The first run found real faults: window-thread
@@ -212,8 +212,9 @@ below is struck through where finished, and what remains is either in [§0.2](#0
 >   for ever (`5773e55`).
 > - Fileops never replaces or deletes another file in a move or copy: the move claims the name
 >   with a hard link, the copy creates its target with `create_new`, and free space is checked
->   per volume (`4b4f7d2`, checked on a real exFAT RAM disk). Undo removes a Finish folder it
->   emptied (`9a18a5b`).
+>   per volume (`4b4f7d2`, checked on a real exFAT RAM disk). Undo removes a folder the run
+>   made once it is empty, and clears the marker from a folder that was there before
+>   (`9a18a5b`, `80eeec5`).
 > - Session data lives in each platform's data folder (`6dc121f`). The decode cache is a share
 >   of the machine's real RAM through `sysinfo` (`ef042ac`). Windows: the HEIF size passes as
 >   `0`, not an Int32 overflow (`b37aeb9`); the release exe has no console (`891e7dc`); the exe

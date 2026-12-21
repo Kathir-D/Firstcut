@@ -40,7 +40,8 @@ sweep (§4.5) is enforced across the workspace.
 - A photo that cannot decode says so, with the reason. The decode cache is sized from the
   machine's RAM. Session data lives in each platform's data folder.
 - Moves and copies never replace or delete another file, and free space is checked per
-  volume. Undo Finish removes a folder that the run made and that undo emptied.
+  volume. Undo Finish removes a folder that the run made and that undo emptied, and leaves the
+  folders that were there before.
 - The Info panel shows the fields chosen in Settings, histogram first. A Debug HUD shows
   frame times, the decode queue, the cache and memory. Cells show ratings as Finish reads
   them and mark rejects. Z and a trackpad pinch zoom to 1:1.
