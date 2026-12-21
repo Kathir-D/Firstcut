@@ -128,7 +128,8 @@ pub enum Selecting {
 /// view state.
 pub struct Model {
     phase: Phase,
-    session: Option<Session>,
+    /// Shared so a background rescan can reconcile the folder while the window keeps painting.
+    session: Option<Arc<Session>>,
     folder_name: String,
     folder: Option<PathBuf>,
     /// In capture order (app-model.md).
@@ -695,7 +696,7 @@ impl Model {
     /// Re-reads the open session's snapshot into the model without another disk pass. The Finish
     /// run already rescanned the folder after moving files; this is what makes the strip agree.
     fn sync_from_session(&mut self) {
-        let Some(snapshot) = self.session.as_ref().map(Session::snapshot) else {
+        let Some(snapshot) = self.session.as_deref().map(Session::snapshot) else {
             return;
         };
         self.adopt_snapshot(snapshot);
@@ -836,7 +837,7 @@ impl Model {
                 self.current_photo_index = within;
             }
         }
-        self.session = Some(session);
+        self.session = Some(Arc::new(session));
         self.phase = Phase::Culling;
         self.finish = crate::finish::FinishStage::Hidden;
         self.last_error = applied.err().map(|err| err.to_string());
@@ -1369,7 +1370,27 @@ impl Model {
     }
 
     pub fn session_root(&self) -> Option<&Session> {
-        self.session.as_ref()
+        self.session.as_deref()
+    }
+
+    /// The open session, for a rescan on another thread (`Session::rescan` takes its own lock
+    /// only after the folder has been read). The result comes back through
+    /// [`Model::finish_background_rescan`].
+    pub fn background_rescan_session(&self) -> Option<Arc<Session>> {
+        if self.phase == Phase::Loading { None } else { self.session.clone() }
+    }
+
+    /// Installs what a background rescan of `session` found. A result for a session that is no
+    /// longer open (the user opened another folder meanwhile) is dropped.
+    pub fn finish_background_rescan(&mut self, session: &Arc<Session>, result: Result<(), String>) {
+        if !self.session.as_ref().is_some_and(|open| Arc::ptr_eq(open, session)) {
+            return;
+        }
+        if let Err(message) = result {
+            self.last_error = Some(message);
+            return;
+        }
+        self.sync_from_session();
     }
 }
 
@@ -1793,6 +1814,28 @@ mod tests {
         let mut model = Model::new();
         model.open_folder_in(folder.path(), sessions.path()).unwrap();
         assert!(model.current_batch().unwrap().visited);
+    }
+
+    #[test]
+    fn a_background_rescan_lands_only_in_the_session_it_read() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(3);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.go_to_photo(1);
+        let cursor = model.current_photo_id();
+        let session = model.background_rescan_session().expect("a shoot is open");
+        std::fs::write(folder.path().join("IMG_0004.CR3"), synthetic(4)).unwrap();
+        let worker = Arc::clone(&session);
+        let result = std::thread::spawn(move || worker.rescan().map(|_| ()).map_err(|err| err.to_string())).join().unwrap();
+        model.finish_background_rescan(&session, result);
+        assert_eq!(model.photos().len(), 4, "the new photograph arrives");
+        assert_eq!(model.current_photo_id(), cursor, "the cursor stays on its photograph");
+
+        let other = shoot_of(2);
+        model.open_folder_in(other.path(), sessions.path()).unwrap();
+        model.finish_background_rescan(&session, Ok(()));
+        assert_eq!(model.photos().len(), 2, "a rescan of the folder the user left changes nothing");
     }
 
     #[test]

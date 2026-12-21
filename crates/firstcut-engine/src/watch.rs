@@ -23,7 +23,9 @@ pub fn watch(folder: &Path) -> Result<(FolderWatcher, mpsc::Receiver<()>), Strin
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         // Errors are reported as a change too: a folder that became unreadable should reconcile
         // into "the photos are gone", not silently keep showing them.
-        let _ = result;
+        if result.as_ref().is_ok_and(|event| !matters(event)) {
+            return;
+        }
         let _ = sender.try_send(());
     })
     .map_err(|err| format!("starting the folder watcher: {err}"))?;
@@ -31,9 +33,50 @@ pub fn watch(folder: &Path) -> Result<(FolderWatcher, mpsc::Receiver<()>), Strin
     Ok((FolderWatcher { _watcher: watcher }, receiver))
 }
 
+/// Whether an event can change the set of photographs. Firstcut's own writes (a sidecar after
+/// every rating, a kept list, a temporary file) cannot, and reporting them made every rating
+/// start a full rescan of the folder on the window thread (v1 watched photo files only). A path
+/// with no extension may be a folder that came or went with photos inside, so it counts.
+pub fn matters(event: &notify::Event) -> bool {
+    if matches!(event.kind, notify::EventKind::Access(_)) {
+        return false;
+    }
+    if event.need_rescan() || event.paths.is_empty() {
+        return true;
+    }
+    event.paths.iter().any(|path| {
+        let hidden = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
+        !hidden && (path.extension().is_none() || firstcut_meta::meta::is_photo_path(path))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event(kind: notify::EventKind, path: &str) -> notify::Event {
+        notify::Event::new(kind).add_path(std::path::PathBuf::from(path))
+    }
+
+    #[test]
+    fn our_own_sidecar_and_list_writes_are_not_a_change_to_the_shoot() {
+        let modify = notify::EventKind::Modify(notify::event::ModifyKind::Any);
+        assert!(!matters(&event(modify, "/shoot/IMG_0001.xmp")), "a rating's sidecar");
+        assert!(!matters(&event(modify, "/shoot/IMG_0001.xmp.tmp")), "the sidecar's temporary file");
+        assert!(!matters(&event(modify, "/shoot/kept.txt")), "a kept list");
+        assert!(!matters(&event(modify, "/shoot/.DS_Store")), "Finder's own file");
+        assert!(!matters(&event(notify::EventKind::Access(notify::event::AccessKind::Any), "/shoot/IMG_0001.CR3")), "a read");
+    }
+
+    #[test]
+    fn photos_and_folders_coming_and_going_are_a_change() {
+        let create = notify::EventKind::Create(notify::event::CreateKind::Any);
+        let remove = notify::EventKind::Remove(notify::event::RemoveKind::Any);
+        assert!(matters(&event(create, "/shoot/IMG_0002.CR3")));
+        assert!(matters(&event(remove, "/shoot/IMG_0003.jpg")));
+        assert!(matters(&event(remove, "/shoot/_Not kept")), "a folder may have held photos");
+        assert!(matters(&notify::Event::new(create)), "an event without a path is not dropped");
+    }
     use std::time::{Duration, Instant};
 
     #[test]

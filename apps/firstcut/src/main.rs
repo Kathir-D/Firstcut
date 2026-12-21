@@ -158,7 +158,20 @@ struct Shell {
     /// The first-photo fast path's background scan. The placeholder is already on screen; when
     /// this delivers, `finish_open` swaps the real catalog in.
     open_job: Option<mpsc::Receiver<Result<Session, String>>>,
+    /// When the watcher last reported a change that is not reconciled yet. A card copy is
+    /// hundreds of events; the rescan waits for [`RESCAN_QUIET`] of silence and runs once.
+    change_seen: Option<Instant>,
+    /// The rescan running on its own thread, and the session it reads. The window keeps
+    /// painting meanwhile: a scan of 900 RAW files is a fifth of a second.
+    rescan_job: Option<RescanJob>,
 }
+
+/// A rescan on its own thread: the session it reads, and where its result arrives.
+type RescanJob = (Arc<Session>, mpsc::Receiver<Result<(), String>>);
+
+/// How long the folder must be quiet before a rescan starts (v1's watcher latency was 1.5 s;
+/// shorter is fine now that the rescan never blocks the window).
+const RESCAN_QUIET: Duration = Duration::from_millis(400);
 
 impl Shell {
     fn new(
@@ -201,6 +214,8 @@ impl Shell {
             watched_folder: None,
             sessions_dir: firstcut_catalog::sessions_dir().ok(),
             open_job: None,
+            change_seen: None,
+            rescan_job: None,
         };
         // The Welcome screen lists the shoots already in this sessions directory; a folder
         // argument still wins and opens immediately.
@@ -302,23 +317,59 @@ impl Shell {
         }
     }
 
-    /// Drains the watcher's "something changed" token and reconciles. Events that arrive while
-    /// the app is busy coalesce into one rescan, which is what FSEvents gives us anyway.
-    fn poll_watcher(&mut self) {
+    /// Drains the watcher's "something changed" token, and reconciles on a background thread
+    /// once the folder has been quiet for [`RESCAN_QUIET`]. Returns how long until the next
+    /// check is due, so the window wakes for it without input.
+    fn poll_watcher(&mut self) -> Option<Duration> {
+        if let Some((session, receiver)) = self.rescan_job.as_ref() {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    let session = Arc::clone(session);
+                    self.rescan_job = None;
+                    if let Err(err) = &result {
+                        eprintln!("firstcut: rescan failed: {err}");
+                    }
+                    self.model.finish_background_rescan(&session, result);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.rescan_job = None,
+            }
+        }
         // During the fast path the catalog is one placeholder and the scan is already on its way;
         // leave the token in the bounded channel so the change is reconciled once the real
         // session is in rather than being scanned into nothing.
         if self.model.phase() == Phase::Loading {
-            return;
+            return None;
         }
-        let mut changed = false;
         if let Some((_, events)) = self.watcher.as_ref() {
             while events.try_recv().is_ok() {
-                changed = true;
+                self.change_seen = Some(Instant::now());
             }
         }
-        if changed && let Err(err) = self.model.rescan_folder() {
-            eprintln!("firstcut: rescan failed: {err}");
+        if self.rescan_job.is_some() {
+            return Some(Duration::from_millis(50));
+        }
+        let seen = self.change_seen?;
+        let quiet = seen.elapsed();
+        if quiet < RESCAN_QUIET {
+            return Some(RESCAN_QUIET - quiet);
+        }
+        self.change_seen = None;
+        let session = self.model.background_rescan_session()?;
+        let (sender, receiver) = mpsc::channel();
+        let worker = Arc::clone(&session);
+        let spawned = std::thread::Builder::new().name("firstcut-rescan".to_string()).spawn(move || {
+            let _ = sender.send(worker.rescan().map(|_| ()).map_err(|err| err.to_string()));
+        });
+        match spawned {
+            Ok(_) => {
+                self.rescan_job = Some((session, receiver));
+                Some(Duration::from_millis(50))
+            }
+            Err(err) => {
+                eprintln!("firstcut: the rescan thread could not start: {err}");
+                None
+            }
         }
     }
 }
@@ -351,7 +402,9 @@ impl eframe::App for Shell {
         }
         self.poll_open();
         self.sync_watcher();
-        self.poll_watcher();
+        if let Some(wake) = self.poll_watcher() {
+            ui.ctx().request_repaint_after(wake);
+        }
 
         // Finished decodes land in the cache, then what the surfaces want next is queued — ahead
         // of repainting, so a decode has the whole frame's time to get back before the next try.
