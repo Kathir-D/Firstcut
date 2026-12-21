@@ -55,13 +55,17 @@ pub struct FrameImages<'a> {
     /// Display-tier pixels by photo id, for screens that show more than the cursor's photo
     /// (Compare). Absent ids fall back to the thumbnail, then to the honest placeholder.
     pub display: &'a HashMap<u64, Arc<egui::ColorImage>>,
+    /// Photos the decoder gave up on, with its reason. A photo here with no pixels shows the
+    /// reason instead of "decoding…", which would otherwise wait forever.
+    pub failures: &'a HashMap<u64, String>,
 }
 
 impl FrameImages<'_> {
     /// The frame before anything is decoded (a fresh Welcome, for instance).
     pub fn empty() -> FrameImages<'static> {
-        FrameImages { current: None, thumbs: &EMPTY_THUMBS, histogram: None, display: &EMPTY_THUMBS }
+        FrameImages { current: None, thumbs: &EMPTY_THUMBS, histogram: None, display: &EMPTY_THUMBS, failures: &EMPTY_FAILURES }
     }
 }
 
 static EMPTY_THUMBS: std::sync::LazyLock<HashMap<u64, Arc<egui::ColorImage>>> = std::sync::LazyLock::new(HashMap::new);
+static EMPTY_FAILURES: std::sync::LazyLock<HashMap<u64, String>> = std::sync::LazyLock::new(HashMap::new);

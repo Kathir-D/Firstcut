@@ -501,6 +501,7 @@ impl eframe::App for Shell {
             thumbs: &self.bank.thumbnails,
             histogram: current_frame.as_ref().and_then(BestFrame::histogram),
             display: &self.bank.displays,
+            failures: &self.bank.failures,
         };
         let show_began = Instant::now();
         self.screen.show(ui, &mut self.model, &images);
@@ -595,6 +596,7 @@ impl Shell {
                 thumbs: &bank.thumbnails,
                 histogram: current_frame.as_ref().and_then(BestFrame::histogram),
                 display: &bank.displays,
+                failures: &bank.failures,
             };
             screen.show(ui, model, &images);
         });
@@ -638,6 +640,7 @@ impl Shell {
                 thumbs: &bank.thumbnails,
                 histogram: current_frame.as_ref().and_then(BestFrame::histogram),
                 display: &bank.displays,
+                failures: &bank.failures,
             };
             screen.show(ui, model, &images);
         });
@@ -745,6 +748,9 @@ struct DecodeBank {
     previews: HashMap<u64, Arc<Frame>>,
     /// Display-tier pixels by photo id, kept in step with the pipeline's cache.
     displays: HashMap<u64, Arc<egui::ColorImage>>,
+    /// Photos whose display decode failed, with the reason. The pipeline never retries a
+    /// failed key, so without this the loupe would say "decoding…" for ever.
+    failures: HashMap<u64, String>,
     /// When the cursor last moved, so a held arrow key defers the expensive exact develop.
     last_navigation: Instant,
     last_current: Option<PhotoId>,
@@ -792,6 +798,7 @@ impl DecodeBank {
             thumbnails: HashMap::new(),
             previews: HashMap::new(),
             displays: HashMap::new(),
+            failures: HashMap::new(),
             last_navigation: Instant::now(),
             last_current: None,
             catalog_revision: u64::MAX,
@@ -841,7 +848,10 @@ impl DecodeBank {
                 }
                 Ok(DecodeResult::Failed(job, message)) => {
                     eprintln!("firstcut: {message}");
-                    self.pipeline.fail(&job);
+                    if self.pipeline.fail(&job) && job.tier == Tier::Display {
+                        self.failures.insert(job.id.0, message);
+                        changed = true;
+                    }
                 }
                 Err(_) => break,
             }
@@ -857,6 +867,9 @@ impl DecodeBank {
                 })
                 .unwrap_or_default();
             self.pipeline.set_catalog(catalog);
+            // The pipeline forgets failures of photos that left the catalog; so does the loupe.
+            let pipeline = &self.pipeline;
+            self.failures.retain(|id, _| pipeline.has_failed(PhotoId(*id), Tier::Display));
         }
 
         let current = model.current_photo_id();
@@ -1034,6 +1047,28 @@ mod tests {
     fn a_folder_without_photos_falls_through_to_the_normal_open_error() {
         let folder = tempfile::tempdir().expect("folder");
         assert!(card_shoots(folder.path()).is_empty());
+    }
+
+    /// A photo the decoder cannot open must say so: the pipeline never retries a failed key,
+    /// so a loupe that waits for pixels would say "decoding…" for ever. The synthetic CR3 has
+    /// no embedded JPEG, so its display decode fails for real here.
+    #[test]
+    fn a_photo_that_cannot_decode_is_reported_not_left_decoding() {
+        let sessions = tempfile::tempdir().expect("sessions");
+        let folder = tempfile::tempdir().expect("folder");
+        let bytes = firstcut_meta::meta::cr3::SyntheticCr3::r8().at("2026:08:27 19:54:00").build();
+        std::fs::write(folder.path().join("IMG_0001.CR3"), bytes).expect("photo");
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).expect("the shoot opens");
+        let id = model.current_photo_id().expect("a photo under the cursor");
+        let mut bank = DecodeBank::new(TierBudgets::default(), 2, None, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !bank.failures.contains_key(&id.0) && Instant::now() < deadline {
+            bank.pump(&mut model, Viewport::new(800, 600), false, 1.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bank.frame(id).is_none(), "the synthetic photo has no pixels to show");
+        assert!(bank.failures.contains_key(&id.0), "the display failure reached the loupe's map");
     }
 
     #[test]

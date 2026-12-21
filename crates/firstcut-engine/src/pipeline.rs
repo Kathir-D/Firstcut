@@ -481,6 +481,11 @@ impl<V> Pipeline<V> {
         true
     }
 
+    /// Whether a decode of this key failed and is not retried until the catalog changes.
+    pub fn has_failed(&self, id: PhotoId, tier: Tier) -> bool {
+        self.failed.contains(&Key { id, tier })
+    }
+
     /// Records a failed decode against a job. The slot is released and the key is not retried
     /// until the catalog changes; a corrupt file costs one attempt, not one per frame.
     pub fn fail(&mut self, job: &Job) -> bool {

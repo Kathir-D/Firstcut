@@ -74,7 +74,7 @@ fn the_culling_screen_shows_the_strip_and_rates_through_keys() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: Some(&histogram), display: &bank };
+        let images = FrameImages { current, thumbs: &bank, histogram: Some(&histogram), display: &bank, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -163,7 +163,7 @@ fn the_clipping_overlay_marks_highlight_clipped_pixels() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank };
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -188,7 +188,7 @@ fn the_open_folder_dialog_takes_a_path() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank };
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -214,7 +214,7 @@ fn the_welcome_screen_lists_recent_shoots_and_asks_to_resume() {
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
-        let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty };
+        let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -241,7 +241,7 @@ fn the_whole_batch_reject_asks_first_and_flags_every_frame() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank };
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -275,7 +275,7 @@ fn the_finish_sheet_moves_the_shoot_and_undoes_it() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank };
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -344,7 +344,7 @@ fn the_finish_sheet_shows_the_typed_gate_for_a_permanent_delete() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank };
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -385,7 +385,7 @@ fn an_error_shows_a_dismissible_alert() {
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
-        let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty };
+        let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -415,7 +415,7 @@ fn the_settings_window_edits_general_and_viewer_through_the_model() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank };
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -459,7 +459,7 @@ fn the_keyboard_tab_records_a_chord_into_the_user_keymap() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank };
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -525,7 +525,7 @@ fn a_card_with_two_rolls_asks_which_shoot_to_open() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank };
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -556,7 +556,7 @@ fn the_filmstrip_follows_the_cursor_and_draws_only_visible_cells() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
-        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank };
+        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
         screen.borrow_mut().show(ui, &mut model, &images);
     });
     harness.run();
@@ -570,4 +570,28 @@ fn the_filmstrip_follows_the_cursor_and_draws_only_visible_cells() {
     let name = format!("filmstrip: IMG_{:04}.CR3", index + 1);
     assert!(harness.query_by_label(&name).is_some(), "the current cell is on screen");
     assert!(harness.query_by_label("filmstrip: IMG_0001.CR3").is_none(), "an off-screen cell is not drawn");
+}
+
+/// A photo the decoder gave up on shows why, in the loupe, instead of "decoding…" for ever.
+#[test]
+fn a_photo_that_failed_to_decode_shows_the_reason() {
+    let (_sessions, _folder, model) = shoot();
+    let empty = HashMap::new();
+    let current = model.current_photo_id().unwrap();
+    let failures = HashMap::from([(current.0, "IMG_0001.CR3: no embedded preview".to_string())]);
+    let state = std::cell::RefCell::new(model);
+    let screen = std::cell::RefCell::new(CullScreen::new());
+    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+        let mut model = state.borrow_mut();
+        let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &failures };
+        screen.borrow_mut().show(ui, &mut model, &images);
+    });
+    harness.run();
+    assert!(harness.query_by_label("Could not open this photo").is_some(), "the loupe names the failure");
+    assert!(harness.query_by_label("IMG_0001.CR3: no embedded preview").is_some(), "and gives the reason");
+    assert!(harness.query_by_label("decoding…").is_none(), "it does not wait for pixels that never come");
+    // The next photo has not failed: it still waits honestly.
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    assert!(harness.query_by_label("decoding…").is_some());
 }

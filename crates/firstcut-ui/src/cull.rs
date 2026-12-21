@@ -810,10 +810,11 @@ impl CullScreen {
                     let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     panel.painter().with_clip_rect(rect).image(texture.id(), image_rect, uv, Color32::WHITE);
                 } else {
+                    let placeholder = if images.failures.contains_key(&pane.id) { "Could not open this photo" } else { "decoding…" };
                     panel.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "decoding…",
+                        placeholder,
                         FontId::proportional(13.0),
                         Color32::from_gray(120),
                     );
@@ -1090,9 +1091,18 @@ impl CullScreen {
             self.viewport_pixels = available.size() * panel.ctx().pixels_per_point();
 
             let Some((id, pixels)) = images.current else {
+                let failure = model.current_photo_id().and_then(|id| images.failures.get(&id.0));
                 panel.vertical_centered(|panel| {
                     panel.add_space(panel.available_height() / 2.0 - 20.0);
-                    panel.label(RichText::new("decoding…").weak());
+                    match failure {
+                        Some(reason) => {
+                            panel.label(RichText::new("Could not open this photo").color(Color32::from_rgb(240, 128, 128)));
+                            panel.label(RichText::new(reason).small().weak());
+                        }
+                        None => {
+                            panel.label(RichText::new("decoding…").weak());
+                        }
+                    }
                 });
                 return;
             };
