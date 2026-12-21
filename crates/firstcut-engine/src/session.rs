@@ -504,6 +504,12 @@ impl Session {
         self.listener.batches_changed(self.state().batches.clone());
     }
 
+    /// How many photos have a visual signature so far.
+    #[must_use]
+    pub fn visual_sig_count(&self) -> usize {
+        self.state().sigs.len()
+    }
+
     /// Records a rating. Returns the change, which carries what undo needs.
     ///
     /// The database write is synchronous and the sidecar write is debounced, so this returns in

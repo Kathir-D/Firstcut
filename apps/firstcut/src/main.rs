@@ -77,8 +77,20 @@ fn run(smoke: bool, folder: Option<PathBuf>, control: Option<u16>) -> Result<(),
     if let Some(store) = settings_store() {
         model.attach_settings_store(store);
     }
-    eframe::run_native("firstcut", native_options(), Box::new(move |_cc| Ok(Box::new(Shell::new(smoke, control_receiver, wake_slot, model, folder)))))
-        .map_err(|e| format!("eframe failed to create the window: {e}"))
+    eframe::run_native(
+        "firstcut",
+        native_options(),
+        Box::new(move |cc| {
+            // Every thread that delivers work (decodes, the scan, a rescan, the control channel)
+            // wakes the window with this. egui paints only on input or when asked, so a result
+            // that lands while the user is still would otherwise wait for the next mouse move.
+            if let Ok(mut wake) = wake_slot.lock() {
+                *wake = Some(cc.egui_ctx.clone());
+            }
+            Ok(Box::new(Shell::new(smoke, control_receiver, wake_slot, model, folder, cc.egui_ctx.clone())))
+        }),
+    )
+    .map_err(|e| format!("eframe failed to create the window: {e}"))
 }
 
 /// The window and renderer options every OS starts from.
@@ -166,6 +178,8 @@ struct Shell {
     rescan_job: Option<RescanJob>,
     /// `FIRSTCUT_TRACE=<file>`: one JSON line per painted frame, for the navigation stress test.
     trace: Option<FrameTrace>,
+    /// Handed to the threads that deliver work, so a result is painted when it lands.
+    ctx: egui::Context,
 }
 
 /// The per-frame record the stress test reads (`scripts/stress/analyze.py`): when the frame
@@ -197,6 +211,8 @@ impl FrameTrace {
         if let Some(fields) = line.as_object_mut() {
             fields.insert("t".to_string(), json!(began.duration_since(self.start).as_secs_f64() * 1000.0));
             fields.insert("gap".to_string(), json!(gap));
+            let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or_default();
+            fields.insert("wall".to_string(), json!(wall - began.elapsed().as_secs_f64() * 1000.0));
             fields.insert("cpu".to_string(), json!(began.elapsed().as_secs_f64() * 1000.0));
         }
         let _ = writeln!(self.out, "{line}");
@@ -215,8 +231,9 @@ impl Shell {
         smoke: bool,
         control_receiver: Option<mpsc::Receiver<control::Request>>,
         wake_slot: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
-        model: Model,
+        mut model: Model,
         folder: Option<PathBuf>,
+        ctx: egui::Context,
     ) -> Self {
         let performance = model.performance_settings();
         let fraction = if performance.memory_budget_fraction.is_finite() && performance.memory_budget_fraction > 0.0 {
@@ -237,10 +254,12 @@ impl Shell {
             performance.decode_threads.clamp(1, 16) as usize
         };
         let raw: Option<Arc<dyn RawDecode>> = firstcut_decode_libraw::backend();
+        let wake = ctx.clone();
+        model.set_waker(Arc::new(move || wake.request_repaint()));
         let mut shell = Self {
             model,
             screen: firstcut_ui::CullScreen::new(),
-            bank: DecodeBank::new(TierBudgets::from_total(total_budget), threads, raw),
+            bank: DecodeBank::new(TierBudgets::from_total(total_budget), threads, raw, Some(ctx.clone())),
             frames_painted: 0,
             smoke_logged: false,
             smoke,
@@ -254,6 +273,7 @@ impl Shell {
             change_seen: None,
             rescan_job: None,
             trace: FrameTrace::from_env(),
+            ctx,
         };
         // The Welcome screen lists the shoots already in this sessions directory; a folder
         // argument still wins and opens immediately.
@@ -293,6 +313,7 @@ impl Shell {
         let sessions = self.sessions_dir.clone();
         let (sender, receiver) = mpsc::channel();
         let label = folder.display().to_string();
+        let wake = self.ctx.clone();
         let spawned = std::thread::Builder::new().name("firstcut-open".to_string()).spawn(move || {
             let result = match sessions {
                 Some(dir) => Session::open_with(&folder, &dir, listener, &settings),
@@ -301,6 +322,7 @@ impl Shell {
                     .and_then(|dir| Session::open_with(&folder, &dir, listener, &settings)),
             };
             let _ = sender.send(result.map_err(|err| err.to_string()));
+            wake.request_repaint();
         });
         match spawned {
             Ok(_) => self.open_job = Some(receiver),
@@ -396,8 +418,10 @@ impl Shell {
         let session = self.model.background_rescan_session()?;
         let (sender, receiver) = mpsc::channel();
         let worker = Arc::clone(&session);
+        let wake = self.ctx.clone();
         let spawned = std::thread::Builder::new().name("firstcut-rescan".to_string()).spawn(move || {
             let _ = sender.send(worker.rescan().map(|_| ()).map_err(|err| err.to_string()));
+            wake.request_repaint();
         });
         match spawned {
             Ok(_) => {
@@ -633,6 +657,9 @@ impl Shell {
 /// exact tier progressive without ever making navigation wait on it.
 const EXACT_RAW_SETTLE: Duration = Duration::from_millis(250);
 
+/// How many photos on each side of the cursor the pipeline is told about, in capture order.
+const FOCUS_SEQUENCE_REACH: usize = 48;
+
 /// One decoded frame as the surfaces receive it: the pixels plus the histogram computed from
 /// those exact (already oriented) pixels. Caching them together is what makes the Info panel's
 /// data seam orientation-safe — there is no second decode to disagree with the loupe.
@@ -726,13 +753,15 @@ struct DecodeBank {
 }
 
 impl DecodeBank {
-    fn new(budgets: TierBudgets, workers: usize, raw: Option<Arc<dyn RawDecode>>) -> Self {
+    /// `wake` asks the window for a frame when a decode lands (`None` in headless tests).
+    fn new(budgets: TierBudgets, workers: usize, raw: Option<Arc<dyn RawDecode>>, wake: Option<egui::Context>) -> Self {
         let (results, receiver) = mpsc::channel::<DecodeResult>();
         let mut senders = Vec::new();
         for index in 0..workers.max(1) {
             let (sender, jobs) = mpsc::channel::<Job>();
             let results = results.clone();
             let raw = raw.clone();
+            let wake = wake.clone();
             let name = format!("firstcut-decode-{index}");
             if let Err(err) = std::thread::Builder::new().name(name).spawn(move || {
                 while let Ok(job) = jobs.recv() {
@@ -742,6 +771,9 @@ impl DecodeBank {
                     };
                     if results.send(result).is_err() {
                         break; // the window closed; the worker is done
+                    }
+                    if let Some(wake) = wake.as_ref() {
+                        wake.request_repaint();
                     }
                 }
             }) {
@@ -830,7 +862,17 @@ impl DecodeBank {
             self.last_navigation = Instant::now();
         }
         let exact_raw = model.exact_raw() && self.last_navigation.elapsed() >= EXACT_RAW_SETTLE;
-        let focus = Focus { windows: model.focus_windows(), current, viewport, zoomed, zoom, zoom_lock: model.zoom_lock(), exact_raw };
+        let focus = Focus {
+            windows: model.focus_windows(),
+            // Wider than any prefetch window, so the pipeline's own budgets decide the reach.
+            sequence: model.focus_sequence(FOCUS_SEQUENCE_REACH, FOCUS_SEQUENCE_REACH),
+            current,
+            viewport,
+            zoomed,
+            zoom,
+            zoom_lock: model.zoom_lock(),
+            exact_raw,
+        };
         self.pipeline.set_focus(focus);
         self.fill_workers();
 

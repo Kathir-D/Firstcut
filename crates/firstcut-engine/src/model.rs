@@ -157,6 +157,8 @@ pub struct Model {
     /// Thumbnails that finished while the full scan was still running: there is no `Session` to
     /// submit them to yet, so they wait here and are handed over by [`Model::load_session`].
     pending_signatures: Vec<(PhotoId, VisualSig)>,
+    /// Started on the first signature; see [`SignatureWorker`].
+    signature_worker: Option<SignatureWorker>,
     /// Recent shoots for the Welcome screen, read from the session databases.
     recents: Vec<RecentShoot>,
     /// Where those databases live. The app attaches it at construction; `open_folder_in` records
@@ -166,6 +168,9 @@ pub struct Model {
     keymap: Keymap,
     /// Defaults + the user's own chords, and the file that holds them.
     keymap_store: Option<KeymapStore>,
+    /// Wakes the window when the session queues something from another thread (a re-batch, a
+    /// sidecar failure). A window that paints only on input would otherwise show it late.
+    waker: Option<Waker>,
     /// The Finish sheet's stage; `Hidden` whenever the culling screen is the surface.
     finish: crate::finish::FinishStage,
 }
@@ -190,12 +195,19 @@ impl Model {
             settings_store: None,
             catalog_revision: 0,
             pending_signatures: Vec::new(),
+            signature_worker: None,
             recents: Vec::new(),
             sessions_dir: None,
             keymap: Keymap::defaults(),
             keymap_store: None,
+            waker: None,
             finish: crate::finish::FinishStage::Hidden,
         }
+    }
+
+    /// Sets how the session's listener wakes the window (the app passes egui's repaint).
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
     }
 
     /// Attaches the user's keymap file and makes its layered result the map the window routes.
@@ -383,10 +395,29 @@ impl Model {
     /// frame still contributes to its batch's boundary.
     pub fn submit_thumbnail_pixels(&mut self, id: PhotoId, rgba: &[u8], width: u32, height: u32) {
         let signature = firstcut_batching::batch::visual_sig(rgba, width, height);
-        if let Some(session) = self.session.as_ref() {
-            session.submit_visual_sigs(vec![(id, signature)]);
+        if self.session.is_some() {
+            self.send_signatures(vec![(id, signature)]);
         } else {
             self.pending_signatures.push((id, signature));
+        }
+    }
+
+    /// Hands signatures to the background batcher. A re-batch of a 900-photo shoot is ~4 ms of
+    /// batching and database writes, and thumbnails land ten at a time while an arrow key is
+    /// held: run on the window thread they stalled whole frames and the key repeats were lost.
+    /// If the thread cannot start, the work is done here, as before.
+    fn send_signatures(&mut self, sigs: Vec<(PhotoId, VisualSig)>) {
+        let Some(session) = self.session.clone() else { return };
+        if self.signature_worker.is_none() {
+            self.signature_worker = SignatureWorker::start();
+        }
+        let unsent = match self.signature_worker.as_ref() {
+            Some(worker) => worker.sender.send((session, sigs)).err().map(|failed| failed.0),
+            None => Some((session, sigs)),
+        };
+        if let Some((session, sigs)) = unsent {
+            self.signature_worker = None;
+            session.submit_visual_sigs(sigs);
         }
     }
 
@@ -436,6 +467,16 @@ impl Model {
             }
         }
         windows
+    }
+
+    /// The photos around the cursor in capture order, across batch edges: up to `behind`
+    /// before it and `ahead` after it, the cursor's own photo included. The pipeline prefetches
+    /// along this, so the next batch is never a cold start.
+    pub fn focus_sequence(&self, behind: usize, ahead: usize) -> Vec<PhotoId> {
+        let before: usize = self.batches.iter().take(self.current_batch_index).map(BatchVm::count).sum();
+        let position = before + self.current_photo_index;
+        let first = position.saturating_sub(behind);
+        self.batches.iter().flat_map(|batch| batch.photo_ids.iter().copied()).skip(first).take(position - first + ahead + 1).collect()
     }
 
     /// Changes when the photo catalog does; the app's decode bank watches it.
@@ -722,7 +763,7 @@ impl Model {
 
     /// `open_folder` with the sessions directory chosen (tests, `bench --folder`).
     pub fn open_folder_in(&mut self, folder: &Path, sessions_dir: &Path) -> Result<(), String> {
-        let listener = SessionForwarder { errors: self.pending_errors.clone(), batches: self.pending_batches.clone() };
+        let listener = SessionForwarder { errors: self.pending_errors.clone(), batches: self.pending_batches.clone(), waker: self.waker.clone() };
         let session = Session::open_with(folder, sessions_dir, Arc::new(listener), &self.session_settings()).map_err(|err| {
             self.last_error = Some(err.to_string());
             self.phase = Phase::Welcome;
@@ -789,7 +830,7 @@ impl Model {
     /// A listener the app's scan thread can hand to `Session::open_in`, so re-batches and XMP
     /// failures queue on the same channels [`Model::drain_session_messages`] already drains.
     pub fn session_listener(&self) -> Arc<dyn SessionListener> {
-        Arc::new(SessionForwarder { errors: Arc::clone(&self.pending_errors), batches: Arc::clone(&self.pending_batches) })
+        Arc::new(SessionForwarder { errors: Arc::clone(&self.pending_errors), batches: Arc::clone(&self.pending_batches), waker: self.waker.clone() })
     }
 
     /// What the app's settings say the open session must do. The scan thread opens with these,
@@ -850,10 +891,9 @@ impl Model {
         }
         // Thumbnails decoded against the placeholder catalog still count; hand their signatures
         // to the session now that one exists.
-        if !self.pending_signatures.is_empty()
-            && let Some(session) = self.session.as_ref()
-        {
-            session.submit_visual_sigs(std::mem::take(&mut self.pending_signatures));
+        if !self.pending_signatures.is_empty() {
+            let sigs = std::mem::take(&mut self.pending_signatures);
+            self.send_signatures(sigs);
         }
     }
 
@@ -1400,6 +1440,41 @@ impl Default for Model {
     }
 }
 
+/// Runs `Session::submit_visual_sigs` off the window thread. Everything queued while one
+/// re-batch runs is joined into the next, so a burst of thumbnails costs a few re-batches, not
+/// one per photo. Re-batches still arrive through the session listener, so the model applies
+/// them exactly where it did before.
+struct SignatureWorker {
+    sender: std::sync::mpsc::Sender<SignatureBatch>,
+}
+
+type SignatureBatch = (Arc<Session>, Vec<(PhotoId, VisualSig)>);
+
+impl SignatureWorker {
+    fn start() -> Option<Self> {
+        let (sender, receiver) = std::sync::mpsc::channel::<SignatureBatch>();
+        std::thread::Builder::new()
+            .name("firstcut-batching".to_string())
+            .spawn(move || {
+                while let Ok((mut session, mut sigs)) = receiver.recv() {
+                    while let Ok((next, more)) = receiver.try_recv() {
+                        if Arc::ptr_eq(&next, &session) {
+                            sigs.extend(more);
+                        } else {
+                            // A different shoot was opened: finish the old one's work first.
+                            session.submit_visual_sigs(std::mem::take(&mut sigs));
+                            session = next;
+                            sigs = more;
+                        }
+                    }
+                    session.submit_visual_sigs(sigs);
+                }
+            })
+            .ok()?;
+        Some(Self { sender })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum UndoSide {
     Before,
@@ -1424,13 +1499,26 @@ fn is_reviewed(rating: &Rating) -> bool {
 struct SessionForwarder {
     errors: Arc<Mutex<Vec<String>>>,
     batches: Arc<Mutex<Vec<Vec<Batch>>>>,
+    waker: Option<Waker>,
 }
+
+impl SessionForwarder {
+    fn wake(&self) {
+        if let Some(waker) = self.waker.as_ref() {
+            waker();
+        }
+    }
+}
+
+/// Asks the window for a frame. Called from other threads.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 impl SessionListener for SessionForwarder {
     fn batches_changed(&self, batches: Vec<Batch>) {
         if let Ok(mut queue) = self.batches.lock() {
             queue.push(batches);
         }
+        self.wake();
     }
 
     fn files_changed(&self) {
@@ -1442,6 +1530,7 @@ impl SessionListener for SessionForwarder {
         if let Ok(mut queue) = self.errors.lock() {
             queue.push(message);
         }
+        self.wake();
     }
 }
 
@@ -1836,6 +1925,65 @@ mod tests {
         model.open_folder_in(other.path(), sessions.path()).unwrap();
         model.finish_background_rescan(&session, Ok(()));
         assert_eq!(model.photos().len(), 2, "a rescan of the folder the user left changes nothing");
+    }
+
+    /// The batcher runs off the window thread; what it decides still reaches the model.
+    #[test]
+    fn thumbnail_signatures_reach_the_batcher_without_the_window_waiting() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(4);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        let ids: Vec<PhotoId> = model.photos().iter().map(|photo| photo.meta.id).collect();
+        // Two very different frames, so the batcher has a reason to look.
+        for (position, id) in ids.iter().enumerate() {
+            let shade = if position < 2 { 0u8 } else { 255u8 };
+            model.submit_thumbnail_pixels(*id, &[shade; 16 * 16 * 4], 16, 16);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while model.session_root().unwrap().visual_sig_count() < ids.len() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(model.session_root().unwrap().visual_sig_count(), ids.len(), "every signature reached the session");
+        model.drain_session_messages();
+        assert!(model.current_photo_id().is_some(), "the model still has a cursor after the re-batch");
+    }
+
+    #[test]
+    fn the_focus_sequence_crosses_batch_edges_around_the_cursor() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(6);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        let ids: Vec<PhotoId> = model.photos().iter().map(|photo| photo.meta.id).collect();
+        let batch = |index: u32, photos: &[PhotoId]| Batch { id: batch_id(photos[0]), index, photo_ids: photos.to_vec(), provisional: true };
+        model.pending_batches.lock().unwrap().push(vec![batch(0, &ids[0..2]), batch(1, &ids[2..4]), batch(2, &ids[4..6])]);
+        model.drain_session_messages();
+        model.jump_batch(true);
+        model.go_to_photo(1);
+        assert_eq!(model.focus_sequence(2, 1), ids[1..5].to_vec(), "two behind, the cursor, one ahead, over both edges");
+        assert_eq!(model.focus_sequence(10, 10), ids, "clamped to the shoot");
+    }
+
+    /// A re-batch queued from the batcher's thread must wake the window: egui paints only on
+    /// input or when asked, and the first open sat in "Loading" until the user moved the mouse.
+    #[test]
+    fn a_re_batch_from_another_thread_wakes_the_window() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(2);
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut model = Model::new();
+        let counter = Arc::clone(&woken);
+        model.set_waker(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let listener = model.session_listener();
+        let ids: Vec<PhotoId> = vec![PhotoId(1)];
+        std::thread::spawn(move || listener.batches_changed(vec![Batch { id: batch_id(ids[0]), index: 0, photo_ids: ids, provisional: true }]))
+            .join()
+            .unwrap();
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop((sessions, folder));
     }
 
     #[test]
