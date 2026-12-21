@@ -68,6 +68,12 @@ const DISPLAY_PREFETCH_BEHIND: usize = 12;
 /// The next batch's first frames are warmed before the cursor crosses the batch boundary. Without
 /// this, every boundary is a cold start exactly when the user is moving fastest.
 const DISPLAY_PREFETCH_NEXT_BATCH: usize = 8;
+/// How far the ~7 ms navigation preview is prefetched along capture order: well past the display
+/// window's reach in the direction of travel, a little behind for a change of mind.
+const PREVIEW_PREFETCH_AHEAD: usize = 16;
+const PREVIEW_PREFETCH_BEHIND: usize = 4;
+/// The rank the background thumbnail sweep starts at: after every frame the user can reach.
+const SWEEP_RANK: u32 = 10_000;
 
 /// Bytes each tier may hold. Split from one total so Settings → Performance keeps a single
 /// number, in sixteenths: thumbnails 1, navigation previews 1, displays 10 (five eighths), and
@@ -182,6 +188,10 @@ pub fn fit_edge(width: u32, height: u32, orientation: u8, viewport: Viewport) ->
 #[derive(Clone, Debug, Default)]
 pub struct Focus {
     pub windows: Vec<Vec<PhotoId>>,
+    /// The photos around the cursor in capture order, across batch edges (the model's
+    /// `focus_sequence`). Preview and display prefetch walk this, so a batch boundary is not a
+    /// cold start. Empty means "the current batch only", the rule before it existed.
+    pub sequence: Vec<PhotoId>,
     pub current: Option<PhotoId>,
     /// The loupe's backing pixels. The pipeline fits each photograph's own aspect into this
     /// rectangle; `0×0` before the window has a size falls back to [`FALLBACK_DISPLAY_EDGE`].
@@ -279,6 +289,17 @@ pub struct Pipeline<V> {
     focus: Focus,
     stats: Stats,
     next_generation: u64,
+    /// The way the cursor last moved along the sequence. The long side of the prefetch window
+    /// goes in front of the user, so holding ← is as warm as holding →.
+    forward: bool,
+    /// Capture order, from the catalog, for the background thumbnail sweep.
+    order: Vec<PhotoId>,
+    /// Photos whose thumbnail was decoded at least once (or failed). The sweep asks for each
+    /// photo once: it exists for the batcher's signatures and to fill the strip, and an evicted
+    /// thumbnail is asked for again only when the strip's windows want it.
+    swept: HashSet<PhotoId>,
+    /// Every key in `demand`, the sweep's included: a pending job outside it is cancelled.
+    queued: HashSet<Key>,
 }
 
 impl<V> Pipeline<V> {
@@ -299,6 +320,10 @@ impl<V> Pipeline<V> {
             focus: Focus::default(),
             stats: Stats::default(),
             next_generation: 0,
+            forward: true,
+            order: Vec::new(),
+            swept: HashSet::new(),
+            queued: HashSet::new(),
         }
     }
 
@@ -325,7 +350,9 @@ impl<V> Pipeline<V> {
     }
 
     pub fn update_catalog(&mut self, sources: Vec<Source>) {
+        self.order = sources.iter().map(|source| source.meta.id).collect();
         let next: HashMap<PhotoId, Source> = sources.into_iter().map(|source| (source.meta.id, source)).collect();
+        self.swept.retain(|id| next.contains_key(id));
         self.cache.retain(|key, _| next.contains_key(&key.id));
         self.best_edge.retain(|key, _| next.contains_key(&key.id));
         self.failed.retain(|key| next.contains_key(&key.id));
@@ -355,6 +382,15 @@ impl<V> Pipeline<V> {
     /// releases those in-flight slots immediately; the late result is discarded on arrival.
     pub fn set_focus(&mut self, focus: Focus) {
         let previous_current = self.focus.current;
+        if let (Some(before), Some(now)) = (previous_current, focus.current)
+            && before != now
+        {
+            let sequence = if focus.sequence.is_empty() { focus.windows.first().map(Vec::as_slice).unwrap_or_default() } else { &focus.sequence };
+            let at = |id: PhotoId| sequence.iter().position(|candidate| *candidate == id);
+            if let (Some(from), Some(to)) = (at(before), at(now)) {
+                self.forward = to > from;
+            }
+        }
         self.focus = focus;
         if !self.focus.exact_raw {
             self.drop_tier(Tier::ExactRaw);
@@ -366,7 +402,7 @@ impl<V> Pipeline<V> {
             self.retain_only(Tier::ExactRaw, keep);
         }
         self.pinned = self.pinned_keys();
-        let stale: Vec<Key> = self.pending.keys().filter(|key| !self.demanded.contains(key)).copied().collect();
+        let stale: Vec<Key> = self.pending.keys().filter(|key| !self.queued.contains(key)).copied().collect();
         for key in stale {
             self.pending.remove(&key);
             self.stats.cancellations = self.stats.cancellations.saturating_add(1);
@@ -424,6 +460,9 @@ impl<V> Pipeline<V> {
             return false;
         }
         self.pending.remove(&key);
+        if key.tier == Tier::Thumbnail {
+            self.swept.insert(key.id);
+        }
         self.best_edge.insert(key, self.best_edge.get(&key).copied().unwrap_or(0).max(edge));
         let bytes = (self.bytes_of)(&value);
         self.store(key, Entry { value, bytes, edge });
@@ -452,6 +491,9 @@ impl<V> Pipeline<V> {
             return false;
         }
         self.pending.remove(&key);
+        if key.tier == Tier::Thumbnail {
+            self.swept.insert(key.id);
+        }
         self.failed.insert(key);
         self.stats.decode_failures = self.stats.decode_failures.saturating_add(1);
         true
@@ -695,23 +737,38 @@ impl<V> Pipeline<V> {
             }
         }
 
-        // Preview prefetch: the current batch only, four behind and eight ahead. One decode is
-        // ~9 ms, so a burst of arrows has warm pixels for the whole next screenful.
-        if let Some(position) = current_position {
-            for offset in -4i64..=8 {
-                if offset == 0 {
-                    continue;
+        // Prefetch walks capture order across batch edges when the model gave the sequence, so
+        // the next batch is as warm as the rest of this one; without it, the current batch.
+        let sequence: Vec<PhotoId> = if self.focus.sequence.is_empty() { current_batch.clone() } else { self.focus.sequence.clone() };
+        let sequence_position = current.and_then(|id| sequence.iter().position(|candidate| *candidate == id));
+        // `(ahead, behind)` are in the direction of travel; this turns them into offsets.
+        let forward = self.forward;
+        let around = |ahead: usize, behind: usize| -> Vec<(i64, u32)> {
+            let mut offsets = Vec::with_capacity(ahead + behind);
+            for step in 1..=ahead.max(behind) {
+                let step_i = step as i64;
+                // In front of the user first at each distance, then behind.
+                if step <= ahead {
+                    offsets.push((if forward { step_i } else { -step_i }, (step as u32) * 2));
                 }
+                if step <= behind {
+                    offsets.push((if forward { -step_i } else { step_i }, (step as u32) * 2 + 1));
+                }
+            }
+            offsets
+        };
+
+        // Preview prefetch: one decode is ~7 ms, so a burst of arrows has warm pixels well past
+        // the display window.
+        let (preview_ahead, preview_behind) = if self.focus.sequence.is_empty() { (8, 4) } else { (PREVIEW_PREFETCH_AHEAD, PREVIEW_PREFETCH_BEHIND) };
+        if let Some(position) = sequence_position {
+            for (offset, step_rank) in around(preview_ahead, preview_behind) {
                 let Some(index) = position.checked_add_signed(offset as isize) else { continue };
-                let Some(id) = current_batch.get(index).copied() else { continue };
+                let Some(id) = sequence.get(index).copied() else { continue };
                 if !self.sources.contains_key(&id) {
                     continue;
                 }
-                demand.push(Demand {
-                    key: Key { id, tier: Tier::Preview },
-                    target_edge: PREVIEW_EDGE,
-                    rank: 100 + (offset.unsigned_abs() as u32) * 2 + u32::from(offset < 0),
-                });
+                demand.push(Demand { key: Key { id, tier: Tier::Preview }, target_edge: PREVIEW_EDGE, rank: 100 + step_rank });
             }
         }
 
@@ -721,23 +778,16 @@ impl<V> Pipeline<V> {
         // while the current one is painted. The window is deliberately after the current
         // batch's strip thumbnails (rank 1_000) and before the next batch's strip (rank 2_000).
         let (ahead, behind, head) = self.display_window(viewport);
-        if let Some(position) = current_position {
-            for offset in -(behind as i64)..=(ahead as i64) {
-                if offset == 0 {
-                    continue;
-                }
+        if let Some(position) = sequence_position {
+            for (offset, step_rank) in around(ahead, behind) {
                 let Some(index) = position.checked_add_signed(offset as isize) else { continue };
-                let Some(id) = current_batch.get(index).copied() else { continue };
+                let Some(id) = sequence.get(index).copied() else { continue };
                 let Some(source) = self.sources.get(&id) else { continue };
                 let full = source.meta.width.max(source.meta.height);
                 let zoom_prefetch = self.focus.zoom_lock && offset == 1;
                 let fitted = fit_edge(source.meta.width, source.meta.height, source.meta.orientation, viewport);
                 let target_edge = if self.focus.zoomed || zoom_prefetch { zoomed_edge(fitted, full, self.focus.zoom) } else { fitted };
-                demand.push(Demand {
-                    key: Key { id, tier: Tier::Display },
-                    target_edge,
-                    rank: 1_500 + (offset.unsigned_abs() as u32) * 2 + u32::from(offset < 0),
-                });
+                demand.push(Demand { key: Key { id, tier: Tier::Display }, target_edge, rank: 1_500 + step_rank });
             }
         }
         // Warm the heads of both neighbouring batches too: a batch boundary must not turn a
@@ -746,7 +796,11 @@ impl<V> Pipeline<V> {
         if !self.focus.zoomed {
             for (window, base_rank) in [(1usize, 1_800u32), (2usize, 1_900u32)] {
                 let Some(batch) = self.focus.windows.get(window) else { continue };
-                for (index, id) in batch.iter().take(head).enumerate() {
+                // The next batch is entered at its first frame; the previous one at its last
+                // ("previous batch" and ← over the edge both land there).
+                let heads: Vec<PhotoId> =
+                    if window == 1 { batch.iter().take(head).copied().collect() } else { batch.iter().rev().take(head).copied().collect() };
+                for (index, id) in heads.iter().enumerate() {
                     let Some(source) = self.sources.get(id) else { continue };
                     if self.focus.current == Some(*id) {
                         continue;
@@ -774,8 +828,25 @@ impl<V> Pipeline<V> {
             }
         }
 
+        // Demand ranks never repeat a key at a worse rank than its first; the sort is stable,
+        // so the duplicate further down is simply already satisfied or pending.
         demand.sort_by_key(|demand| demand.rank);
         self.demanded = demand.iter().map(|demand| demand.key).collect();
+
+        // The background sweep: every photo's thumbnail once, nearest the cursor first, after
+        // all the work the user can see. The batcher needs a signature per photo to refine the
+        // batches, and the strip fills in. Sweep keys are not "demanded", so the thumbnail
+        // budget may evict them; `swept` stops them from being asked for again.
+        let current_order = current.and_then(|id| self.order.iter().position(|candidate| *candidate == id)).unwrap_or(0);
+        for (index, id) in self.order.iter().enumerate() {
+            let key = Key { id: *id, tier: Tier::Thumbnail };
+            if self.swept.contains(id) || self.demanded.contains(&key) || self.cache.contains_key(&key) {
+                continue;
+            }
+            let distance = u32::try_from(index.abs_diff(current_order)).unwrap_or(u32::MAX);
+            demand.push(Demand { key, target_edge: THUMBNAIL_EDGE, rank: SWEEP_RANK.saturating_add(distance) });
+        }
+        self.queued = demand.iter().map(|demand| demand.key).collect();
         self.demand = demand;
     }
 }
@@ -946,6 +1017,89 @@ mod tests {
             assert!(pipeline.contains(PhotoId(id), Tier::Display), "the next batch's head is warm too");
         }
         assert!(!pipeline.contains(PhotoId(49), Tier::Display), "only the next batch's head is prefetched");
+    }
+
+    /// Small batches: the cursor crosses a batch edge on most presses. With the capture-order
+    /// sequence, the frames past the edge are as warm as the ones inside the batch.
+    fn small_batches(current: u64) -> Focus {
+        let batches: Vec<Vec<PhotoId>> = (0..20).map(|batch| vec![PhotoId(batch * 2 + 1), PhotoId(batch * 2 + 2)]).collect();
+        let index = usize::try_from((current - 1) / 2).unwrap();
+        let mut windows = vec![batches[index].clone()];
+        windows.extend(batches.get(index + 1).cloned());
+        if index > 0 {
+            windows.push(batches[index - 1].clone());
+        }
+        Focus {
+            windows,
+            sequence: (1..=40).map(PhotoId).collect(),
+            current: Some(PhotoId(current)),
+            viewport: Viewport::new(2048, 1365),
+            ..Focus::default()
+        }
+    }
+
+    #[test]
+    fn prefetch_follows_capture_order_across_batch_edges() {
+        let mut pipeline = Pipeline::new(TierBudgets::default(), bytes);
+        pipeline.set_catalog(wide_catalog());
+        pipeline.set_focus(small_batches(11));
+        settle(&mut pipeline, &[0; 8]);
+        for id in 12..=27 {
+            assert!(pipeline.contains(PhotoId(id), Tier::Preview), "preview {id} past the batch edge is warm");
+        }
+        for id in 12..=30 {
+            assert!(pipeline.contains(PhotoId(id), Tier::Display), "display {id} past the batch edge is warm");
+        }
+    }
+
+    #[test]
+    fn the_long_side_of_the_window_follows_the_direction_of_travel() {
+        let mut pipeline = Pipeline::new(TierBudgets::default(), bytes);
+        pipeline.set_catalog(wide_catalog());
+        pipeline.set_focus(small_batches(31));
+        pipeline.set_focus(small_batches(30)); // one step back: the user is moving backward
+        settle(&mut pipeline, &[0; 8]);
+        for id in 14..=29 {
+            assert!(pipeline.contains(PhotoId(id), Tier::Preview), "preview {id} behind the cursor is warm when moving back");
+        }
+        assert!(!pipeline.contains(PhotoId(36), Tier::Preview), "the short side is behind the user now");
+    }
+
+    #[test]
+    fn the_sweep_decodes_every_thumbnail_once_after_the_visible_work() {
+        let mut pipeline = Pipeline::new(TierBudgets::default(), bytes);
+        pipeline.set_catalog(wide_catalog());
+        pipeline.set_focus(small_batches(11));
+        let mut order = Vec::new();
+        while let Some(job) = pipeline.next_job() {
+            // A frame later the focus is reported again; queued sweep work must survive it.
+            pipeline.set_focus(small_batches(11));
+            order.push((job.id, job.tier));
+            assert!(pipeline.complete(&job, vec![0; 8], job.target_edge), "{:?} {:?} was not cancelled", job.id, job.tier);
+        }
+        for id in 1..=80 {
+            assert!(pipeline.contains(PhotoId(id), Tier::Thumbnail), "thumbnail {id} was swept");
+        }
+        let first_sweep = order.iter().position(|(id, tier)| *tier == Tier::Thumbnail && id.0 > 40).unwrap();
+        assert!(order[..first_sweep].iter().any(|(id, tier)| *id == PhotoId(30) && *tier == Tier::Display), "the sweep waits for the visible work");
+        assert_eq!(order.iter().filter(|(_, tier)| *tier == Tier::Thumbnail).count(), 80, "each thumbnail once");
+    }
+
+    #[test]
+    fn the_previous_batch_is_warmed_at_the_end_the_user_enters_it() {
+        let mut pipeline = Pipeline::new(TierBudgets::default(), bytes);
+        pipeline.set_catalog(wide_catalog());
+        let first: Vec<PhotoId> = (1..=40).map(PhotoId).collect();
+        let second: Vec<PhotoId> = (41..=80).map(PhotoId).collect();
+        pipeline.set_focus(Focus {
+            windows: vec![second, Vec::new(), first],
+            current: Some(PhotoId(70)),
+            viewport: Viewport::new(2048, 1365),
+            ..Focus::default()
+        });
+        settle(&mut pipeline, &[0; 8]);
+        assert!(pipeline.contains(PhotoId(40), Tier::Display), "the previous batch's last frame is where ‹ lands");
+        assert!(!pipeline.contains(PhotoId(1), Tier::Display));
     }
 
     #[test]
