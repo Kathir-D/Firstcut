@@ -318,6 +318,28 @@ fn a_typed_path_that_is_not_a_folder_says_so_in_the_dialog() {
 }
 
 #[test]
+fn finish_leaves_the_user_on_a_photo_that_is_still_there() {
+    let app = open_shoot();
+    let run = |id: &str, args: serde_json::Value| dispatch(&mut app.model.borrow_mut(), id, &args).unwrap();
+    run("batch.goto", json!({ "index": 3 }));
+    run("rate.stars", json!({ "stars": 5 }));
+    // The user stands in a batch that Finish empties.
+    run("batch.goto", json!({ "index": 1 }));
+    run("photo.next", json!({}));
+    let mut window = app.window();
+    for label in ["Finish…", "Continue", "Continue", "Preview", "Finish", "Done"] {
+        window.get_by_label(label).click();
+        window.run();
+        // The list of files takes two more frames to give the dialog its height.
+        window.run_steps(2);
+    }
+    let model = app.model.borrow();
+    assert_eq!(model.photos().len(), 1);
+    assert!(model.current_photo().is_some(), "the cursor goes to a photo that is left");
+    assert_eq!(model.batches().len(), 1, "a batch without photos is not listed");
+}
+
+#[test]
 fn settings_change_how_the_open_shoot_is_batched() {
     let app = open_shoot();
     let mut window = app.window();

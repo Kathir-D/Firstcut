@@ -110,7 +110,25 @@ impl FinishSheet {
             // the model keeps the reason in `last_error`, which the error alert shows.
             let _ = dispatch(model, id, &params);
         }
+        if matches!(stage, FinishStage::Report { .. }) && !model.finish_stage().is_visible() {
+            leave_emptied_batch(model);
+        }
         asked.pick
+    }
+}
+
+/// Finish can take every photo of the current batch away. The first photo that is left is a better
+/// place to stand than an empty window.
+fn leave_emptied_batch(model: &mut Model) {
+    if model.current_photo().is_some() {
+        return;
+    }
+    let left = model.batches().iter().enumerate().find_map(|(batch_index, batch)| {
+        let photo_index = batch.photo_ids.iter().position(|id| model.photo(*id).is_some())?;
+        Some((batch_index, photo_index))
+    });
+    if let Some((batch_index, photo_index)) = left {
+        crate::photos::select_photo(model, batch_index, photo_index);
     }
 }
 
@@ -316,7 +334,7 @@ fn check_step(
         ui,
         &format!("{} kept, {} not kept. Nothing has changed yet.", theme::number(summary.kept_count()), theme::number(summary.unkept_count())),
     );
-    ui.add_space(2.0);
+    ui.add_space(8.0);
     if plan.is_empty() {
         ui.label(theme::body("There is nothing to do with these choices."));
     }
@@ -328,11 +346,13 @@ fn check_step(
     }
     // Bounded, so many warnings (one per photo that was left alone) cannot push the buttons off the
     // window.
-    if !plan.warnings.is_empty() {
+    // The sheet says the omitted one in its own words, next to the word to type.
+    let warnings: Vec<&String> = plan.warnings.iter().filter(|warning| *warning != "Deleting permanently cannot be undone").collect();
+    if !warnings.is_empty() {
+        ui.add_space(4.0);
         ScrollArea::vertical().id_salt("finish-warnings").max_height(84.0).show(ui, |list| {
             list.spacing_mut().item_spacing.y = 4.0;
-            // The sheet says this one in its own words, next to the word to type.
-            for warning in plan.warnings.iter().filter(|warning| *warning != "Deleting permanently cannot be undone") {
+            for warning in warnings {
                 let (text, matters) = readable(warning, folder);
                 if matters {
                     theme::warning(list, &text, theme::AMBER);
@@ -343,6 +363,7 @@ fn check_step(
         });
     }
     if !plan.is_empty() {
+        ui.add_space(6.0);
         egui::Frame::new().fill(theme::FIELD).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |list| {
             list.set_width(list.available_width());
             list.spacing_mut().item_spacing.y = 0.0;

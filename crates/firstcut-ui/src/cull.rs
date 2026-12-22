@@ -701,9 +701,9 @@ impl CullScreen {
                 name_text(bar, rect, id, text);
                 right = rect.left() - 24.0;
             };
-            let in_batch = model.current_batch().map_or(0, |batch| batch.photo_ids.len());
+            let (position, in_batch) = place_in_batch(model);
             if in_batch > 0 && model.phase() == Phase::Culling {
-                place(bar, &format!("{} of {in_batch}", model.current_photo_index() + 1), theme::TEXT, "position");
+                place(bar, &format!("{position} of {in_batch}"), theme::TEXT, "position");
             }
             if self.view != ScreenView::Grid {
                 if self.is_zoomed() {
@@ -912,6 +912,15 @@ pub(crate) fn list_row(ui: &mut Ui, height: f32, name: &str, place: Option<&str>
 /// Names painted text for a screen reader.
 fn name_text(ui: &Ui, rect: Rect, id: &str, text: &str) {
     ui.interact(rect, ui.scope_id().with(id), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+}
+
+/// The current photo's number in its batch, and how many there are. A photo that left the folder
+/// does not count, although the batch keeps its id for an undo.
+pub(crate) fn place_in_batch(model: &Model) -> (usize, usize) {
+    let Some(batch) = model.current_batch() else { return (0, 0) };
+    let present = |ids: &[PhotoId]| ids.iter().filter(|id| model.photo(**id).is_some()).count();
+    let before = batch.photo_ids.get(..=model.current_photo_index()).unwrap_or(&batch.photo_ids);
+    (present(before), present(&batch.photo_ids))
 }
 
 /// The message stays until the user closes it. Success clears it in the engine on the next
