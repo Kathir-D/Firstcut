@@ -129,7 +129,8 @@ pub struct CullScreen {
     fonts_ready: bool,
     /// The photo the filmstrip last scrolled to. When the cursor moves away from it, the strip
     /// scrolls the new one into the middle. The grid keeps its own.
-    pub(crate) strip_followed: Option<(u64, u32)>,
+    pub(crate) strip_followed: Option<(u64, u32, u32)>,
+    pub(crate) strip_settles: bool,
     pub(crate) grid_followed: Option<u64>,
     pub(crate) loading_since: Option<(PhotoId, Instant)>,
     chrome: WindowChrome,
@@ -174,6 +175,7 @@ impl CullScreen {
             bundle_choices: Vec::new(),
             fonts_ready: false,
             strip_followed: None,
+            strip_settles: false,
             grid_followed: None,
             loading_since: None,
             chrome: WindowChrome::default(),

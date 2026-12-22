@@ -126,9 +126,9 @@ pub(crate) fn sheet(ctx: &egui::Context, model: &Model) -> bool {
     theme::dialog(ctx, "shortcuts", 800.0, "Keyboard shortcuts", |ui| {
         let gap = 32.0;
         // Room on the right for the scroll bar of a small window.
-        let column = (ui.available_width() - gap - 12.0) / 2.0;
+        let column = (ui.available_width() - gap - 16.0) / 2.0;
         let height = (ctx.content_rect().height() - 190.0).max(160.0);
-        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(height).show(ui, |ui| {
             let top = ui.cursor().min;
             let mut bottom = top.y;
             // Rate is as long as the other three together with a little left over, so the two

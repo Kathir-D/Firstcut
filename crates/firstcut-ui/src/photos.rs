@@ -198,10 +198,17 @@ impl CullScreen {
         let total = x - STRIP_GAP + 16.0;
         // The strip follows the cursor when it moves, and only then: between moves the user may
         // scroll it by hand to look elsewhere.
-        // A window of a new width moves the middle, so the strip follows again.
-        let current = current_id.map(|id| (id.0, ui.available_width() as u32));
-        let follow = current != self.strip_followed;
+        // A new window width, or photos that come and go, move the middle, so it follows again.
+        let current = current_id.map(|id| (id.0, ui.available_width() as u32, total as u32));
+        // egui checks an offset against the length and the width of the frame before. A place past
+        // that old end must not spring back, so the frame after sets it again, without the spring.
+        let moved = current != self.strip_followed;
+        let follow = moved || self.strip_settles;
+        self.strip_settles = moved;
         self.strip_followed = current;
+        if moved {
+            ui.ctx().request_repaint();
+        }
 
         let mut clicked: Option<(usize, usize)> = None;
         let frame = egui::Frame::new().fill(theme::FIELD);
@@ -209,6 +216,7 @@ impl CullScreen {
             let width = strip.available_width();
             let mut area = egui::ScrollArea::horizontal().auto_shrink([false, false]);
             if follow && let Some(at) = current_at {
+                strip.spacing_mut().scroll.kinetic.rubber_band = false;
                 area = area.horizontal_scroll_offset((at - width / 2.0).clamp(0.0, (total - width).max(0.0)));
             }
             area.show_viewport(strip, |row, viewport| {
@@ -449,7 +457,9 @@ impl CullScreen {
                         panel.painter().text(pane.center(), Align2::CENTER_CENTER, text, theme::regular(theme::BODY), ink);
                     }
                 }
-                let row = Rect::from_min_size(pos2(left, pane.bottom() + 6.0), vec2(width, 24.0));
+                // As wide as the photo, so the name and the marks stand below its edges.
+                let row_width = if zoomed || cells.len() == 1 { width } else { fit.x.clamp(160.0_f32.min(width), width) };
+                let row = Rect::from_center_size(pos2(pane.center().x, pane.bottom() + 18.0), vec2(row_width, 24.0));
                 if selected && cells.len() > 1 {
                     panel.painter().rect_filled(row, 6.0, theme::PLATE);
                 }
