@@ -15,6 +15,7 @@ use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem as PlainItem, Pr
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplication, NSTitlebarSeparatorStyle, NSToolbar, NSWindow, NSWindowStyleMask, NSWindowToolbarStyle};
+use objc2_foundation::{NSUserDefaults, ns_string};
 
 /// The room the close, minimise and zoom buttons take at the left of the toolbar.
 const WINDOW_BUTTONS: f32 = 78.0;
@@ -51,6 +52,15 @@ pub struct MacWindow {
     lines: Vec<Line>,
     clicks: mpsc::Receiver<usize>,
     title_bar: TitleBar,
+}
+
+/// AppKit adds its own lines to a View and an Edit menu. The app has its own Full Screen command,
+/// and no text to dictate. AppKit reads this one time, so call it before the window opens.
+pub fn keep_menus_plain() {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    defaults.setBool_forKey(false, ns_string!("NSFullScreenMenuItemEverywhere"));
+    defaults.setBool_forKey(true, ns_string!("NSDisabledDictationMenuItem"));
+    defaults.setBool_forKey(true, ns_string!("NSDisabledCharacterPaletteMenuItem"));
 }
 
 impl MacWindow {

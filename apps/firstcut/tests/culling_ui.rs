@@ -675,7 +675,7 @@ fn a_photo_that_failed_to_decode_shows_the_reason() {
     let (_sessions, _folder, model) = shoot();
     let empty = HashMap::new();
     let current = model.current_photo_id().unwrap();
-    let failures = HashMap::from([(current.0, "IMG_0001.CR3: no embedded preview".to_string())]);
+    let failures = HashMap::from([(current.0, "/shoot/IMG_0001.CR3 (Display): /shoot/IMG_0001.CR3: has no embedded JPEG to display".to_string())]);
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
@@ -687,7 +687,7 @@ fn a_photo_that_failed_to_decode_shows_the_reason() {
     harness.run();
     harness.snapshot("failed-photo");
     assert!(harness.query_by_label("Could not open this photo").is_some(), "the loupe names the failure");
-    assert!(harness.query_by_label("IMG_0001.CR3: no embedded preview").is_some(), "and gives the reason");
+    assert!(harness.query_by_label("The file has no embedded JPEG to display.").is_some(), "and gives the reason, with no path");
     assert!(harness.query_by_label("Loading…").is_none(), "it does not wait for pixels that never come");
     // The next photo has not failed: it still waits honestly.
     harness.key_press(egui::Key::ArrowRight);

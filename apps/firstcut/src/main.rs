@@ -64,6 +64,8 @@ fn main() {
         }
         index += 1;
     }
+    #[cfg(target_os = "macos")]
+    mac::keep_menus_plain();
     if let Err(err) = run(smoke, folder, control) {
         eprintln!("firstcut: {err}");
         std::process::exit(1);

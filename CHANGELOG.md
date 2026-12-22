@@ -42,7 +42,7 @@ sweep (§4.5) is enforced across the workspace.
   a held 30 Hz tap loses 0 of 600 keys, and key-to-screen p99 is 35 ms.
 - A 100% zoom decodes the pixels it shows. Before, the pipeline compared a frame to the best
   frame it had made, so the fitted frame answered every zoom and 100% stayed soft.
-- A photo that cannot decode says so, with the reason. The decode cache is sized from the
+- A photo that cannot decode says so, with the reason and no path, and its frame has a warning mark. The decode cache is sized from the
   machine's RAM. Session data lives in each platform's data folder.
 - Moves and copies never replace or delete another file, and free space is checked per
   volume. Undo Finish removes a folder that the run made and that undo emptied, and leaves the
