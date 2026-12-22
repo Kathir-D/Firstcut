@@ -711,6 +711,11 @@ impl Model {
                 self.finish = crate::finish::FinishStage::Options { summary, options };
                 Ok(())
             }
+            // "Back to Options" on the failure screen: the choices are read from Settings again.
+            crate::finish::FinishStage::Failed { summary, .. } => {
+                self.finish = crate::finish::FinishStage::Summary(summary);
+                self.show_finish_options()
+            }
             _ => Err("finish.back: there is no previous Finish screen".to_string()),
         }
     }

@@ -265,13 +265,13 @@ pub fn plan_finish(
                     let root = match resolve_destination(folder, root) {
                         Ok(root) => root,
                         Err(escape) => {
-                            plan.warnings.push(format!("kept folder left alone: {}", escape));
+                            warn_once(&mut plan.warnings, format!("kept folder left alone: {}", escape));
                             continue;
                         }
                     };
                     let destination = unique_destination(&root, &photo.rel_path, &files, &mut reserved);
                     if !root.exists() {
-                        plan.warnings.push(format!("{} does not exist yet, it will be created", root.display()));
+                        warn_once(&mut plan.warnings, format!("{} does not exist yet, it will be created", root.display()));
                     }
                     // A move to another volume is a copy as far as free space goes.
                     let copies = matches!(options.kept, KeptAction::CopyTo(_));
@@ -325,13 +325,13 @@ pub fn plan_finish(
                     let root = match resolve_destination(folder, root) {
                         Ok(root) => root,
                         Err(escape) => {
-                            plan.warnings.push(format!("not-kept folder left alone: {}", escape));
+                            warn_once(&mut plan.warnings, format!("not-kept folder left alone: {}", escape));
                             continue;
                         }
                     };
                     let destination = unique_destination(&root, &photo.rel_path, &files, &mut reserved);
                     if !root.exists() {
-                        plan.warnings.push(format!("{} does not exist yet, it will be created", root.display()));
+                        warn_once(&mut plan.warnings, format!("{} does not exist yet, it will be created", root.display()));
                     }
                     // An absolute not-kept folder can sit on another volume; that move copies.
                     if crosses_volume(folder, &destination) {
@@ -386,6 +386,14 @@ pub fn plan_finish(
         check_free_space(&copy_destinations, &mut plan.warnings);
     }
     plan
+}
+
+/// Adds a warning about a folder. Every photo that goes to the folder finds the same thing, and a
+/// shoot of 900 photos must say it one time, not 900 times.
+fn warn_once(warnings: &mut Vec<String>, warning: String) {
+    if !warnings.contains(&warning) {
+        warnings.push(warning);
+    }
 }
 
 /// One file of a photo group, with its size on disk.
@@ -490,7 +498,7 @@ fn split_destination(
     let root = match resolve_destination(folder, root) {
         Ok(root) => root,
         Err(escape) => {
-            warnings.push(format!("kept folder left alone: {}", escape));
+            warn_once(warnings, format!("kept folder left alone: {}", escape));
             return None;
         }
     };
@@ -1888,6 +1896,25 @@ mod tests {
         let shoot = Shoot::new();
         let plan = shoot.plan(options(UnkeptAction::MoveToSubfolder("_Not kept yet".into()), KeptAction::None));
         assert!(plan.warnings.iter().any(|w| w.contains("will be created")));
+    }
+
+    /// 900 photos going to one new folder used to give 900 copies of the same line, which pushed
+    /// the sheet's buttons off the window.
+    #[test]
+    fn a_folder_warning_is_given_one_time_not_one_time_per_photo() {
+        let shoot = Shoot::new();
+        assert!(shoot.photos().len() > 1);
+        let nothing_kept = HashMap::new();
+        let opts = options(UnkeptAction::MoveToSubfolder("_Not kept yet".into()), KeptAction::None);
+        let plan = plan_finish(shoot.path(), &shoot.photos(), &nothing_kept, &opts, 0);
+        assert!(plan.ops.len() > 1);
+        assert_eq!(plan.warnings.iter().filter(|w| w.contains("will be created")).count(), 1, "{:?}", plan.warnings);
+
+        let everything_kept: HashMap<u64, Rating> = shoot.photos().iter().map(|photo| (photo.id, Rating::stars(5))).collect();
+        for kept in [KeptAction::CopyTo("Kept yet".into()), KeptAction::MoveTo("Kept yet".into())] {
+            let plan = plan_finish(shoot.path(), &shoot.photos(), &everything_kept, &options(UnkeptAction::Nothing, kept), 0);
+            assert_eq!(plan.warnings.iter().filter(|w| w.contains("will be created")).count(), 1, "{:?}", plan.warnings);
+        }
     }
 
     #[test]

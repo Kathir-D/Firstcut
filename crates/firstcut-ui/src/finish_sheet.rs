@@ -243,15 +243,21 @@ fn dry_run_screen(
     if plan.bytes_to_copy > 0 {
         window.label(RichText::new(format!("{} would be copied.", bytes_label(plan.bytes_to_copy))).small().weak());
     }
-    for warning in &plan.warnings {
-        window.label(RichText::new(warning).small().color(Color32::from_rgb(230, 180, 80)));
+    // Bounded, so many warnings (one per photo that was left alone) cannot push the buttons off the
+    // window.
+    if !plan.warnings.is_empty() {
+        egui::ScrollArea::vertical().id_salt("finish-warnings").max_height(110.0).show(window, |list| {
+            for warning in &plan.warnings {
+                list.label(RichText::new(warning).small().color(Color32::from_rgb(230, 180, 80)));
+            }
+        });
     }
     if !plan.is_undoable() {
         window.label(RichText::new("This run deletes permanently. It cannot be undone.").small().color(DANGER));
     }
 
     window.add_space(6.0);
-    egui::ScrollArea::vertical().max_height(200.0).show(window, |list| {
+    egui::ScrollArea::vertical().id_salt("finish-operations").max_height(200.0).show(window, |list| {
         for line in plan.preview_lines() {
             list.label(RichText::new(line).monospace().small().color(FOREGROUND));
         }
