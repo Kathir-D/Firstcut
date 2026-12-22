@@ -322,7 +322,7 @@ fn general_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     let mut changed = false;
 
     changed |= form_row(body, "Rate with", |ui| {
-        choice(ui, "Rate with", MENU, &mut general.rating_mode, &[(RatingMode::Stars, "Stars"), (RatingMode::KeepNotKeep, "Keep or not keep")])
+        choice(ui, "Rate with", MENU, &mut general.rating_mode, &[(RatingMode::Stars, "Stars"), (RatingMode::KeepNotKeep, "Keep")])
     });
     theme::divider(body);
     changed |= form_row(body, "After a rating", |ui| check(ui, &mut general.auto_advance, "Go to the next photo"));

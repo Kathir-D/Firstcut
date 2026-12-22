@@ -32,6 +32,10 @@ const WIDTH: f32 = 560.0;
 /// The lists inside a step scroll, so the buttons stay on screen in the smallest window.
 const LIST_HEIGHT: f32 = 168.0;
 const LIST_ROW: f32 = 20.0;
+/// Room for three warnings of two lines.
+const WARNINGS_HEIGHT: f32 = 120.0;
+/// Clear space at the right of the file list, for the scroll bar that floats over it.
+const SCROLL_BAR_ROOM: f32 = 12.0;
 
 /// The sheet's transient UI state. Everything durable lives in the engine's `FinishStage`; this
 /// is only what a text field needs between frames.
@@ -355,7 +359,7 @@ fn check_step(
     let warnings: Vec<&String> = plan.warnings.iter().filter(|warning| *warning != "Deleting permanently cannot be undone").collect();
     if !warnings.is_empty() || picks_warning.is_some() {
         ui.add_space(4.0);
-        ScrollArea::vertical().id_salt("finish-warnings").max_height(84.0).show(ui, |list| {
+        ScrollArea::vertical().id_salt("finish-warnings").max_height(WARNINGS_HEIGHT).show(ui, |list| {
             list.spacing_mut().item_spacing.y = 4.0;
             if let Some(text) = picks_warning {
                 theme::warning(list, text, theme::AMBER);
@@ -376,7 +380,7 @@ fn check_step(
             list.set_width(list.available_width());
             list.spacing_mut().item_spacing.y = 0.0;
             // A short window gets a shorter list, so the buttons stay on screen.
-            let room = (list.ctx().content_rect().height() - 380.0).clamp(LIST_ROW * 2.0, LIST_HEIGHT);
+            let room = (list.ctx().content_rect().height() - 296.0 - WARNINGS_HEIGHT).clamp(LIST_ROW * 2.0, LIST_HEIGHT);
             let height = if typed.is_some() { (room - 60.0).max(LIST_ROW * 2.0) } else { room };
             ScrollArea::vertical().id_salt("finish-operations").max_height(height).auto_shrink([false, true]).show_rows(
                 list,
@@ -393,6 +397,8 @@ fn check_step(
                             };
                             if !one_place {
                                 line.with_layout(Layout::right_to_left(Align::Center), |line| {
+                                    // The scroll bar floats over the right edge of the list.
+                                    line.add_space(SCROLL_BAR_ROOM);
                                     line.add(Label::new(theme::secondary(after)).truncate());
                                 });
                             }
@@ -509,21 +515,38 @@ impl Files {
 fn readable(warning: &str, folder: Option<&Path>) -> (String, bool) {
     let mut text = warning.to_string();
     if let Some(folder) = folder {
-        text = text.replace(&format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR), "");
+        text = without_folder(&text, &format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR));
     }
     let creates = text.strip_suffix(" does not exist yet, it will be created").map(|name| format!("The folder “{name}” will be created."));
     let matters = creates.is_none() && !text.starts_with("Kept list: ");
     (theme::sentence(&creates.unwrap_or(text)), matters)
 }
 
+/// `text` without `folder` in front of its paths. A longer path that only has the folder in its
+/// middle stays whole: `/private/var/x/` is not in `/var/x/`.
+fn without_folder(text: &str, folder: &str) -> String {
+    let mut short = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(folder) {
+        short.push_str(before);
+        let starts_a_path = short.chars().next_back().is_none_or(|last| last.is_whitespace() || "\"'“‘(".contains(last));
+        if !starts_a_path {
+            short.push_str(folder);
+        }
+        rest = after;
+    }
+    short.push_str(rest);
+    short
+}
+
 fn verb(kind: &FileOpKind) -> &'static str {
     match kind {
-        FileOpKind::Move => "to",
+        FileOpKind::Move => "move to",
         FileOpKind::Copy => "copy to",
-        FileOpKind::Trash => "to the Trash",
-        FileOpKind::Delete => "deleted",
-        FileOpKind::MarkRejected => "marked as rejected",
-        FileOpKind::WriteList => "list",
+        FileOpKind::Trash => "move to the Trash",
+        FileOpKind::Delete => "delete",
+        FileOpKind::MarkRejected => "mark as rejected",
+        FileOpKind::WriteList => "write the list",
     }
 }
 
@@ -554,7 +577,9 @@ fn report_step(ui: &mut Ui, report: &FinishReport, ran: &[String], enter: bool, 
         }
     } else {
         let verb = if report.was_undo { "put back" } else { "done" };
-        ui.label(theme::body(format!("{} {verb}.", plural(done, "file"))));
+        let all = done + report.failed.len() + report.skipped;
+        let files = if done == all { plural(done, "file") } else { format!("{} of {}", theme::number(done), plural(all, "file")) };
+        ui.label(theme::body(format!("{files} {verb}.")));
     }
     if report.skipped > 0 {
         let skipped = report.skipped;
@@ -760,7 +785,21 @@ fn bytes_label(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Files;
+    use super::{Files, readable, without_folder};
+    use std::path::Path;
+
+    #[test]
+    fn only_a_path_that_starts_with_the_shoot_is_cut_short() {
+        assert_eq!(without_folder("/var/x/_Not kept is new", "/var/x/"), "_Not kept is new");
+        assert_eq!(without_folder("Kept list: /var/x/kept.txt", "/var/x/"), "Kept list: kept.txt");
+        assert_eq!(without_folder("/private/var/x/_Not kept is new", "/var/x/"), "/private/var/x/_Not kept is new");
+        let line = |root: &str| {
+            let sep = std::path::MAIN_SEPARATOR;
+            readable(&format!("{root}{sep}_Not kept does not exist yet, it will be created"), Some(Path::new("/var/x")))
+        };
+        assert_eq!(line("/var/x"), ("The folder “_Not kept” will be created.".to_string(), false));
+        assert!(line("/private/var/x").0.contains("/private/var/x"));
+    }
 
     #[test]
     fn the_check_counts_photos_before_files() {

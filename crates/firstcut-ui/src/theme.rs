@@ -171,6 +171,9 @@ fn style(style: &mut egui::Style) {
     spacing.scroll.floating = true;
     spacing.scroll.bar_width = 8.0;
     spacing.scroll.floating_width = 4.0;
+    // egui darkens the edge of what scrolls. Photos scroll in the grid and the strip, and nothing dark
+    // goes over a photo.
+    spacing.scroll.fade.strength = 0.0;
     let visuals = &mut style.visuals;
     visuals.dark_mode = true;
     visuals.override_text_color = None;
@@ -462,10 +465,10 @@ pub(crate) fn text_field(ui: &mut Ui, name: &str, value: &mut String, hint: &str
     response
 }
 
-/// A scrolled list fades out over one row at its edge, so no line of text is cut through its
-/// letters. Lists of photos keep the light default: nothing dark goes over a photo.
+/// Scrolled text fades out over half a row at its edge, so no line is cut hard through its letters
+/// and the last full row does not look disabled. Photos never fade (see [`install_theme`]).
 pub(crate) fn fade_scrolled_text(ui: &mut Ui) {
-    ui.spacing_mut().scroll.fade = egui::style::ScrollFadeStyle { strength: 1.0, size: 28.0 };
+    ui.spacing_mut().scroll.fade = egui::style::ScrollFadeStyle { strength: 1.0, size: 12.0 };
 }
 
 /// egui gives a slider's knob the gray of its track. A light knob, drawn over it, does not look
@@ -546,12 +549,17 @@ pub(crate) fn dialog_over<R>(ctx: &egui::Context, id: &str, width: f32, title: &
         .shadow(ctx.global_style().visuals.window_shadow);
     let id = egui::Id::unique(("dialog", id));
     // Centred in the part of the window below the toolbar, so its edge does not cut the toolbar.
-    Modal::new(id)
+    let room = (ctx.content_rect().height() - crate::cull::TOOLBAR_HEIGHT - 56.0).max(0.0);
+    let before = ctx.memory(|memory| memory.area_rect(id)).map(|rect| rect.size());
+    let shown = Modal::new(id)
         .area(Modal::default_area(id).anchor(Align2::CENTER_CENTER, vec2(0.0, crate::cull::TOOLBAR_HEIGHT / 2.0)))
         .backdrop_color(backdrop)
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(width);
+            // egui counts the free height from the top edge of the last frame, so a list that
+            // grows would take many frames to reach its size.
+            ui.set_max_height(room);
             // A list that goes on below its edge says so before the pointer is over it.
             ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
             fade_scrolled_text(ui);
@@ -560,8 +568,13 @@ pub(crate) fn dialog_over<R>(ctx: &egui::Context, id: &str, width: f32, title: &
                 ui.add_space(4.0);
             }
             content(ui)
-        })
-        .inner
+        });
+    // egui centres an area by its size in the last frame. Without one more frame, a dialog that
+    // changed its height stays off centre until the next input.
+    if before.is_some_and(|size| (size - shown.response.rect.size()).length() > 0.5) {
+        ctx.request_repaint();
+    }
+    shown.inner
 }
 
 /// The button row at the bottom of a dialog. The first button added is the rightmost.
@@ -606,6 +619,31 @@ mod tests {
         assert_eq!(sentence("the folder could not be read"), "The folder could not be read.");
         assert_eq!(sentence("img_1.cr3: no preview"), "img_1.cr3: no preview.");
         assert_eq!(sentence("Already done."), "Already done.");
+    }
+
+    /// The dialog is centred with the size of its last frame, so its buttons are in the wrong place
+    /// for one frame when the content changes height.
+    #[test]
+    fn a_dialog_that_changes_height_asks_for_one_more_frame() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let time = std::cell::Cell::new(0.0);
+        let frame = |height: f32| {
+            time.set(time.get() + 1.0);
+            let input = egui::RawInput {
+                time: Some(time.get()),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                dialog(ui.ctx(), "test", 400.0, "", |ui| ui.allocate_space(vec2(100.0, height)));
+            });
+            output.textures_delta.clear();
+            output.viewport_output.values().any(|view| view.repaint_delay.is_zero())
+        };
+        assert!((0..10).any(|_| !frame(200.0)), "a dialog that stays the same comes to rest");
+        assert!(frame(120.0), "a new height needs one more frame");
+        assert!((0..3).any(|_| !frame(120.0)), "and then it rests again");
     }
 
     #[test]

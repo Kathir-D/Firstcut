@@ -177,6 +177,8 @@ card with more than one shoot asks which one to open.
 **Dialogs.** A dialog stands below the toolbar. The title at the top left, the buttons at the bottom right, the default button last.
 Return presses the default button and Escape cancels. A dialog that is taller than the window
 scrolls its content, never its buttons. The photo behind it stays visible but darker.
+Scrolled text fades over half a row. Photos in the grid and the filmstrip never fade: nothing dark
+goes over a photo.
 
 **Finish.** The same frame for each step:
 

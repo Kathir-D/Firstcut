@@ -321,6 +321,10 @@ fn the_finish_sheet_moves_the_shoot_and_undoes_it() {
         other => panic!("expected a dry run, got {}", other.name()),
     };
     assert!(ops >= 2, "the two unkept photos have work planned: {ops}");
+    // The picture shows the pointer where it clicked Preview, and a long temporary path moves that
+    // button down one line.
+    harness.remove_cursor();
+    harness.run();
     harness.snapshot("finish-dry-run");
 
     harness.get_by_label("Finish").click();
