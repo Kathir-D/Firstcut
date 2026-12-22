@@ -38,7 +38,7 @@ serde_json = "1"
 # and every call the app makes is a safe one.
 muda = { version = "0.22.3", default-features = false }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSToolbar", "NSWindow"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSUserDefaults"] }
 objc2 = "0.6.5"
 rfd = "0.17"
 rusqlite = { version = "0.38", features = ["bundled"] }

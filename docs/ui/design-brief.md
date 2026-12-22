@@ -161,8 +161,8 @@ Canon body. A small switch changes it to red, green and blue.
 
 ## 4. The other screens
 
-**Welcome.** The name, one button to open a folder, and the last eight shoots with their folder,
-their number of photos and their date.
+**Welcome.** The name, one button to open a folder, and the last eight shoots with their
+number of photos. Two shoots with the same name also show the folder they are in.
 
 **Open Folder.** The system's own panel. "Open Path…" in the File menu takes a typed path. A memory
 card with more than one shoot asks which one to open.

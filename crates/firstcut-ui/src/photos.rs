@@ -131,6 +131,22 @@ fn aspect_of(photo: &PhotoVm) -> f32 {
     if orientation_swaps(photo.meta.orientation) { height / width } else { width / height }
 }
 
+/// An empty frame that stays empty says so.
+fn failed_mark(painter: &egui::Painter, id: PhotoId, place: Rect, images: &FrameImages<'_>) {
+    if images.failures.contains_key(&id.0) {
+        painter.text(place.center(), Align2::CENTER_CENTER, theme::icon::WARNING, theme::icon_font(16.0), theme::SECONDARY);
+    }
+}
+
+/// The decoder's reason without the path in front of it: the line below the photo names the file.
+fn failure_reason(message: &str, file_name: &str) -> String {
+    let reason = message.rsplit_once(&format!("{file_name}: ")).map_or(message, |(_, reason)| reason);
+    match reason.strip_prefix("has ") {
+        Some(rest) => theme::sentence(&format!("the file has {rest}")),
+        None => theme::sentence(reason),
+    }
+}
+
 impl CullScreen {
     // ---- filmstrip ------------------------------------------------------------------------
 
@@ -169,7 +185,8 @@ impl CullScreen {
         let total = x - STRIP_GAP + 16.0;
         // The strip follows the cursor when it moves, and only then: between moves the user may
         // scroll it by hand to look elsewhere.
-        let current = current_id.map(|id| id.0);
+        // A window of a new width moves the middle, so the strip follows again.
+        let current = current_id.map(|id| (id.0, ui.available_width() as u32));
         let follow = current != self.strip_followed;
         self.strip_followed = current;
 
@@ -219,6 +236,7 @@ impl CullScreen {
             }
             None => {
                 row.painter().rect_filled(place, 0.0, theme::SLOT);
+                failed_mark(row.painter(), cell.id, place, images);
             }
         }
         if let Some(color) = cell.ring {
@@ -316,6 +334,7 @@ impl CullScreen {
                     sheet.painter().rect_filled(place.expand(6.0), 6.0, theme::PLATE);
                 }
                 sheet.painter().rect_filled(place, 0.0, theme::SLOT);
+                failed_mark(sheet.painter(), cell.id, place, images);
             }
         }
         let caption = Rect::from_min_max(pos2(place.left(), place.bottom() + 8.0), hit.max);
@@ -452,7 +471,8 @@ impl CullScreen {
                     match failure {
                         Some(reason) => {
                             panel.label(theme::strong("Could not open this photo").color(ink));
-                            panel.label(theme::note(reason, theme::ink_on(self.background, false)));
+                            let name = model.current_photo().map(|photo| file_name_of(&photo.meta.rel_path)).unwrap_or_default();
+                            panel.label(theme::note(failure_reason(reason, &name), theme::ink_on(self.background, false)));
                         }
                         None => {
                             let text = if model.current_photo().is_some() || model.phase() == Phase::Loading {
