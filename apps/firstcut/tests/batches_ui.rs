@@ -129,7 +129,8 @@ fn a_new_folder_asks_how_to_cull_and_keys_wait_for_the_answer() {
     assert!(!app.item("Close Folder").enabled, "the menus wait too");
 
     window.get_by_label("Bursts").click();
-    window.get_by_label("Keep or not keep").click();
+    // The toolbar has the same choice; the dialog is drawn after it.
+    window.get_all_by_label("Keep").last().unwrap().click();
     window.run();
     window.snapshot("first-open-changed");
     window.get_by_label("Continue").click();

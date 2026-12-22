@@ -26,6 +26,8 @@ pub struct RecentShoot {
     pub photo_count: u32,
     /// Photographs of that scan with a rating: stars, a flag, a label or a keep.
     pub rated_count: u32,
+    /// How this shoot is rated, so the list can use the same words as its own screens.
+    pub rating_mode: firstcut_types::RatingMode,
     /// Unix milliseconds, written whenever the session row is touched.
     pub updated_at_ms: i64,
 }
@@ -75,13 +77,14 @@ fn read_one(path: &Path) -> Option<RecentShoot> {
         )
         .unwrap_or(0);
     connection
-        .query_row("SELECT folder_path, folder_name, photo_count, updated_at_ms FROM session WHERE id = 1", [], |row| {
+        .query_row("SELECT folder_path, folder_name, photo_count, updated_at_ms, rating_mode FROM session WHERE id = 1", [], |row| {
             Ok(RecentShoot {
                 folder: PathBuf::from(row.get::<_, String>(0)?),
                 name: row.get(1)?,
                 photo_count: u32::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(u32::MAX),
                 rated_count: u32::try_from(rated.max(0)).unwrap_or(u32::MAX),
                 updated_at_ms: row.get(3)?,
+                rating_mode: firstcut_types::RatingMode::from_db(&row.get::<_, String>(4)?),
             })
         })
         .ok()
@@ -133,7 +136,9 @@ mod tests {
                     VALUES (1,4,0,0,1), (2,0,-1,0,1), (3,0,0,0,1), (4,5,0,0,1);",
             )
             .unwrap();
+        db.set_rating_mode(firstcut_types::RatingMode::KeepNotKeep).unwrap();
         drop(db);
+        assert_eq!(list(sessions.path(), 8)[0].rating_mode, firstcut_types::RatingMode::KeepNotKeep);
         assert_eq!(list(sessions.path(), 8)[0].rated_count, 2, "a cleared rating and a file that is gone do not count");
     }
 

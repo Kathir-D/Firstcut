@@ -37,7 +37,7 @@ impl OpenPath {
         }
         self.search(ctx);
         let mut chosen = None;
-        let (submit, cancel) = theme::dialog(ctx, "open-path", 460.0, "Open a folder by its path", |ui| {
+        let (submit, cancel) = theme::dialog(ctx, "open-path", 460.0, "Open path", |ui| {
             let edit = theme::text_field(ui, "Folder path", &mut self.text, "/Volumes/Card/DCIM/100CANON", f32::INFINITY);
             if !self.focused {
                 edit.request_focus();
@@ -71,7 +71,7 @@ impl OpenPath {
                 edit.request_focus();
             }
             theme::dialog_buttons(ui, |row| {
-                let open = theme::button(row, "Open", Emphasis::Default, !self.text.trim().is_empty()).clicked();
+                let open = theme::button(row, "Open", Emphasis::Default, !self.text.trim().is_empty() && self.problem.is_none()).clicked();
                 let cancel = theme::button(row, "Cancel", Emphasis::Plain, true).clicked();
                 (open || entered || theme::return_pressed(ctx), cancel)
             })

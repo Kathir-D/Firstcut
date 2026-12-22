@@ -238,12 +238,15 @@ impl CullScreen {
     }
 }
 
-/// How far a recent shoot is: "412 of 708 rated", or the number of photos when none is.
+/// How far a recent shoot is: "412 of 708 rated", "marked" when it was culled in Keep mode, or the number of photos when none is.
 pub(crate) fn recent_detail(shoot: &RecentShoot) -> String {
     let photos = shoot.photo_count as usize;
     match shoot.rated_count as usize {
         0 => theme::plural(photos, "photo"),
-        rated => format!("{} of {} rated", theme::number(rated), theme::number(photos)),
+        rated => {
+            let word = if shoot.rating_mode == firstcut_types::RatingMode::Stars { "rated" } else { "marked" };
+            format!("{} of {} {word}", theme::number(rated), theme::number(photos))
+        }
     }
 }
 

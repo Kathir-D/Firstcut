@@ -21,7 +21,7 @@ pub(crate) struct FirstOpen {
 /// What a batch holds in each mode, in one sentence. Settings shows it too.
 pub(crate) fn batching_hint(mode: BatchingMode) -> &'static str {
     match mode {
-        BatchingMode::Plays => "One batch for each play, from the snap to the celebration after it.",
+        BatchingMode::Plays => "One batch for each play, from snap to celebration.",
         BatchingMode::Bursts => "One batch for each burst of the shutter.",
     }
 }
@@ -46,16 +46,19 @@ impl FirstOpen {
             });
             ui.add_space(8.0);
             theme::form_row_with(ui, LABEL, "Rate with", |cell| {
-                let choices = [("Stars", None, None), ("Keep or not keep", None, None)];
+                let choices = [("Stars", None, None), ("Keep", None, None)];
                 if let Some(index) = theme::form_segments(cell, &choices, usize::from(rating == RatingMode::KeepNotKeep)) {
                     rating = if index == 1 { RatingMode::KeepNotKeep } else { RatingMode::Stars };
                 }
                 let hint = match rating {
                     RatingMode::Stars => "Give each photo 1 to 5 stars.".to_string(),
-                    RatingMode::KeepNotKeep => match model.keymap().primary_chord("keep.toggle", None, rating) {
-                        Some(chord) => format!("Press {} to keep a photo.", theme::chord_text(cell.ctx(), &chord)),
-                        None => "Keep a photo, or leave it.".to_string(),
-                    },
+                    RatingMode::KeepNotKeep => {
+                        let key = |command| model.keymap().primary_chord(command, None, rating).map(|chord| theme::chord_text(cell.ctx(), &chord));
+                        match (key("keep.toggle"), key("flag.reject")) {
+                            (Some(keep), Some(reject)) => format!("Press {keep} to keep a photo and {reject} to reject it."),
+                            _ => "Keep or reject each photo.".to_string(),
+                        }
+                    }
                 };
                 cell.add(Label::new(theme::secondary(hint)).wrap());
             });

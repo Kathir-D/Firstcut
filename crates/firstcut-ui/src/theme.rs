@@ -266,8 +266,6 @@ pub(crate) fn chord_text(ctx: &egui::Context, chord: &KeyChord) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Emphasis {
     Plain,
-    /// A second choice beside a plain button: text alone until the pointer is on it.
-    Quiet,
     /// The default button of a dialog. One per dialog.
     Default,
     /// The button that deletes files for good.
@@ -279,7 +277,6 @@ pub(crate) fn button(ui: &mut Ui, text: &str, emphasis: Emphasis, enabled: bool)
     ui.scope(|ui| {
         let (rest, hover, color) = match emphasis {
             Emphasis::Plain => (CONTROL, CONTROL_HOVER, TEXT),
-            Emphasis::Quiet => (Color32::TRANSPARENT, CONTROL, SECONDARY),
             Emphasis::Default => (BLUE, Color32::from_rgb(62, 125, 220), Color32::WHITE),
             Emphasis::Danger => (RED_FILL, Color32::from_rgb(206, 64, 58), Color32::WHITE),
         };

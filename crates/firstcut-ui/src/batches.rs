@@ -139,6 +139,11 @@ impl CullScreen {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.background)).show(ui, |panel| {
             let area = panel.max_rect();
             self.photo_area = Some(area);
+            // The captions of a cut row must not run into the status line.
+            let edge = Rect::from_min_max(pos2(area.left(), area.bottom() - 1.0), area.max);
+            panel.painter().rect_filled(edge, 0.0, theme::LINE);
+            let area = area.with_max_y(edge.top());
+            panel.set_clip_rect(area.intersect(panel.clip_rect()));
             let inner = area.width() - GAP * 2.0;
             let columns = (((inner + GAP) / (COVER + GAP)).floor() as usize).max(1);
             let width = ((inner - GAP * (columns - 1) as f32) / columns as f32).max(40.0);

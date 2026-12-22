@@ -115,7 +115,7 @@ impl FinishSheet {
             if id == "finish.execute"
                 && let FinishStage::DryRun { plan, .. } = &stage
             {
-                self.ran = plan_lines(plan, true);
+                self.ran = plan_lines(plan, model.session_root().map(firstcut_engine::session::Session::folder), true);
             }
             // The sheet is allowed to fail at dispatch (a stale click after the stage moved);
             // the model keeps the reason in `last_error`, which the error alert shows.
@@ -297,7 +297,7 @@ pub(crate) fn unkept_row(ui: &mut Ui, label: &str, kind: &mut UnkeptKind, folder
                     }
                 });
                 if folder.trim().is_empty() {
-                    cell.label(theme::note("Give the subfolder a name.", theme::RED));
+                    cell.label(theme::note("Give the folder a name.", theme::RED));
                 } else {
                     resolved_line(cell, shoot, folder);
                 }
@@ -369,7 +369,7 @@ fn check_step(
     if plan.is_empty() {
         ui.label(theme::body("There is nothing to do with these choices."));
     }
-    let lines = plan_lines(plan, false);
+    let lines = plan_lines(plan, folder, false);
     // One line above already says where every file goes; then the list is only names.
     let one_place = lines.len() == 1;
     for line in lines {
@@ -417,7 +417,9 @@ fn check_step(
                             line.set_height(LIST_ROW);
                             line.label(theme::note(file_name(&op.from), theme::TEXT));
                             let after = match (&op.to, &op.kind) {
-                                (Some(to), FileOpKind::Move | FileOpKind::Copy) => format!("{} {}", verb(&op.kind), parent_name(to)),
+                                (Some(to), FileOpKind::Move | FileOpKind::Copy) => {
+                                    format!("{} {}", verb(&op.kind), place_name(Path::new(to).parent(), folder))
+                                }
                                 _ => verb(&op.kind).to_string(),
                             };
                             if !one_place {
@@ -468,12 +470,13 @@ fn check_step(
 
 /// "Move 90 photos and 9 .xmp files to “_Not kept”": one line for each kind of work and each
 /// folder it goes to. The photos come first, because that is the number the sheet showed before.
-fn plan_lines(plan: &FinishPlan, past: bool) -> Vec<String> {
+/// `folder` is the shoot: a place outside it is written with its whole path.
+fn plan_lines(plan: &FinishPlan, folder: Option<&Path>, past: bool) -> Vec<String> {
     let mut groups: Vec<(FileOpKind, String, Files)> = Vec::new();
     for op in &plan.ops {
         let place = match (&op.kind, &op.to) {
-            (FileOpKind::Move | FileOpKind::Copy, Some(to)) => parent_name(to),
-            (FileOpKind::WriteList, to) => file_name(to.as_deref().unwrap_or(&op.from)),
+            (FileOpKind::Move | FileOpKind::Copy, Some(to)) => place_name(Path::new(to).parent(), folder),
+            (FileOpKind::WriteList, to) => place_name(Some(Path::new(to.as_deref().unwrap_or(&op.from))), folder),
             _ => String::new(),
         };
         match groups.iter_mut().find(|(kind, folder, _)| *kind == op.kind && *folder == place) {
@@ -542,7 +545,11 @@ fn readable(warning: &str, folder: Option<&Path>) -> (String, bool) {
     if let Some(folder) = folder {
         text = without_folder(&text, &format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR));
     }
-    let creates = text.strip_suffix(" does not exist yet, it will be created").map(|name| format!("The folder “{name}” will be created."));
+    let creates = text.strip_suffix(" does not exist yet, it will be created").map(|name| {
+        // The line above has the whole path of a folder outside the shoot.
+        let name = if Path::new(name).is_absolute() { file_name(name) } else { name.to_string() };
+        format!("The folder “{name}” will be created.")
+    });
     let matters = creates.is_none() && !text.starts_with("Kept list: ");
     (theme::sentence(&creates.unwrap_or(text)), matters)
 }
@@ -677,7 +684,7 @@ impl UnkeptKind {
     pub(crate) fn title(self) -> &'static str {
         match self {
             UnkeptKind::MarkRejected => "Mark as rejected",
-            UnkeptKind::Subfolder => "Move to a subfolder",
+            UnkeptKind::Subfolder => "Move to a folder",
             UnkeptKind::Trash => "Move to Trash",
             UnkeptKind::Delete => "Delete permanently",
             UnkeptKind::Nothing => "Leave in place",
@@ -791,9 +798,14 @@ fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned())
 }
 
-/// The name of the folder a file goes into.
-fn parent_name(path: &str) -> String {
-    Path::new(path).parent().and_then(Path::file_name).map_or_else(|| "/".to_string(), |name| name.to_string_lossy().into_owned())
+/// A place Finish writes to: short inside the shoot, the whole path outside it. Two disks can each
+/// have a folder with the same name.
+fn place_name(place: Option<&Path>, folder: Option<&Path>) -> String {
+    let Some(place) = place else { return String::new() };
+    match folder.and_then(|folder| place.strip_prefix(folder).ok()) {
+        Some(inside) if !inside.as_os_str().is_empty() => inside.display().to_string(),
+        _ => place.display().to_string(),
+    }
 }
 
 fn bytes_label(bytes: u64) -> String {
@@ -810,7 +822,7 @@ fn bytes_label(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Files, readable, without_folder};
+    use super::{Files, place_name, readable, without_folder};
     use std::path::Path;
 
     #[test]
@@ -823,7 +835,17 @@ mod tests {
             readable(&format!("{root}{sep}_Not kept does not exist yet, it will be created"), Some(Path::new("/var/x")))
         };
         assert_eq!(line("/var/x"), ("The folder “_Not kept” will be created.".to_string(), false));
-        assert!(line("/private/var/x").0.contains("/private/var/x"));
+        assert_eq!(line("/private/var/y").0, "The folder “_Not kept” will be created.", "the line above it has the path");
+    }
+
+    #[test]
+    fn a_place_outside_the_shoot_shows_its_whole_path() {
+        let shoot = Path::new("/photos/Game");
+        let name = |place: &str| place_name(Some(Path::new(place)), Some(shoot));
+        assert_eq!(name("/photos/Game/_Not kept"), "_Not kept");
+        assert_eq!(name("/Volumes/One/Selects"), "/Volumes/One/Selects");
+        assert_eq!(name("/Volumes/Two/Selects"), "/Volumes/Two/Selects");
+        assert_eq!(name("/photos/Game"), "/photos/Game");
     }
 
     #[test]

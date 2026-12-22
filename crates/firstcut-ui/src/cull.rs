@@ -798,7 +798,7 @@ impl CullScreen {
                         row.label(theme::secondary(theme::chord_text(row.ctx(), &chord)));
                     }
                     row.add_space(8.0);
-                    if theme::button(row, "Open Path…", Emphasis::Quiet, true).clicked() {
+                    if theme::button(row, "Open Path…", Emphasis::Plain, true).clicked() {
                         self.open_path.visible = true;
                     }
                 });
