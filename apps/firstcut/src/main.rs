@@ -28,6 +28,8 @@ use firstcut_types::PhotoId;
 use serde_json::json;
 
 mod control;
+#[cfg(target_os = "macos")]
+mod mac;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -93,6 +95,7 @@ fn run(smoke: bool, folder: Option<PathBuf>, control: Option<u16>) -> Result<(),
             if let Ok(mut wake) = wake_slot.lock() {
                 *wake = Some(cc.egui_ctx.clone());
             }
+            firstcut_ui::install_theme(&cc.egui_ctx);
             Ok(Box::new(Shell::new(smoke, control_receiver, wake_slot, model, folder, cc.egui_ctx.clone())))
         }),
     )
@@ -107,8 +110,12 @@ fn run(smoke: bool, folder: Option<PathBuf>, control: Option<u16>) -> Result<(),
 /// so this only narrows the list when the user asks.
 fn native_options() -> eframe::NativeOptions {
     use eframe::egui_wgpu::WgpuSetup;
+    let viewport = egui::ViewportBuilder::default().with_title("Firstcut").with_inner_size([1200.0, 760.0]).with_min_inner_size([640.0, 380.0]);
+    // The toolbar is the title bar on a Mac (`mac.rs`); elsewhere the system draws its own.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Firstcut").with_inner_size([1200.0, 760.0]).with_min_inner_size([640.0, 380.0]),
+        viewport,
         // Inter covers the UI; a system fallback would put a different glyph on each OS and
         // bring back the snapshot drift M5 exists to remove.
         system_font_fallback: false,
@@ -137,6 +144,21 @@ fn native_options() -> eframe::NativeOptions {
         }
     }
     options
+}
+
+/// Shows the system's file panel for one of the screen's questions. `None` when it is cancelled.
+fn ask_system_panel(request: firstcut_ui::PickRequest) -> Option<PathBuf> {
+    use firstcut_ui::PickRequest;
+    let panel = rfd::FileDialog::new();
+    match request {
+        PickRequest::OpenFolder => panel.set_title("Open Folder").pick_folder(),
+        PickRequest::FinishFolder | PickRequest::DefaultFinishFolder => panel.set_title("Choose Folder").pick_folder(),
+        PickRequest::FinishList | PickRequest::DefaultFinishList => {
+            panel.set_title("Save List").set_file_name("Kept photos.txt").add_filter("Text", &["txt"]).save_file()
+        }
+        PickRequest::KeymapImport => panel.set_title("Import Keys").add_filter("Keymap", &["json"]).pick_file(),
+        PickRequest::KeymapExport => panel.set_title("Export Keys").set_file_name("Firstcut keys.json").add_filter("Keymap", &["json"]).save_file(),
+    }
 }
 
 /// The settings file lives next to the Sessions directory (the `Sessions`
@@ -188,6 +210,9 @@ struct Shell {
     hud: DebugHud,
     /// Handed to the threads that deliver work, so a result is painted when it lands.
     ctx: egui::Context,
+    /// The system menu bar and the unified title bar.
+    #[cfg(target_os = "macos")]
+    mac: Option<mac::MacWindow>,
 }
 
 /// The per-frame record the stress test reads (`scripts/stress/analyze.py`): when the frame
@@ -284,6 +309,8 @@ impl Shell {
             trace: FrameTrace::from_env(),
             hud: DebugHud::default(),
             ctx,
+            #[cfg(target_os = "macos")]
+            mac: None,
         };
         // The Welcome screen lists the shoots already in this sessions directory; a folder
         // argument still wins and opens immediately.
@@ -295,6 +322,10 @@ impl Shell {
         }
         if let Some(folder) = folder {
             shell.start_open(folder);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            shell.mac = mac::MacWindow::install(&shell.ctx, &shell.screen, &shell.model);
         }
         shell
     }
@@ -494,7 +525,8 @@ impl eframe::App for Shell {
         let viewport = Viewport::new(viewport_width, viewport_height);
         let zoomed = self.screen.is_zoomed();
         let pump_began = Instant::now();
-        if self.bank.pump(&mut self.model, viewport, zoomed, self.screen.zoom()) {
+        let zoom = self.screen.zoom();
+        if self.bank.pump(&mut self.model, viewport, zoomed, zoom) {
             ui.ctx().request_repaint();
         }
         // An exact develop is deliberately deferred while the cursor moves. Egui only repaints
@@ -509,6 +541,13 @@ impl eframe::App for Shell {
         let pump_ms = pump_began.elapsed().as_secs_f64() * 1000.0;
         self.model.drain_session_messages();
 
+        #[cfg(target_os = "macos")]
+        if let Some(window) = self.mac.as_mut() {
+            window.update(ui.ctx(), &mut self.screen, &mut self.model);
+            let chrome = window.chrome();
+            self.screen.set_chrome(chrome);
+        }
+
         let current_id = self.model.current_photo_id();
         let current_frame = current_id.and_then(|id| self.bank.frame(id));
         let images = firstcut_ui::FrameImages {
@@ -516,17 +555,24 @@ impl eframe::App for Shell {
             thumbs: &self.bank.thumbnails,
             histogram: current_frame.as_ref().and_then(BestFrame::histogram),
             display: &self.bank.displays,
+            previews: &self.bank.preview_images,
             failures: &self.bank.failures,
+            loading: self.bank.is_loading(current_id),
         };
         let show_began = Instant::now();
         self.screen.show(ui, &mut self.model, &images);
+        // The decodes were queued for the size and zoom of the frame before this one. When this
+        // frame changed them, the next frame must run to ask for the right pixels.
+        if self.screen.viewport_size() != (viewport_width, viewport_height) || self.screen.zoom() != zoom {
+            ui.ctx().request_repaint();
+        }
         let show_ms = show_began.elapsed().as_secs_f64() * 1000.0;
-        // Browse… asks for the platform picker. `rfd` is the app's dependency, not the UI's:
-        // on macOS this is the NSOpenPanel that also carries the document-folder permission.
-        if self.screen.take_browse_request()
-            && let Some(folder) = rfd::FileDialog::new().set_title("Open Shoot Folder").pick_folder()
+        // `rfd` is the app's dependency, not the UI's: on macOS this is the system's own panel,
+        // which also carries the permission for the Documents folder.
+        if let Some(request) = self.screen.take_pick_request()
+            && let Some(path) = ask_system_panel(request)
         {
-            self.screen.offer_open_path(folder);
+            self.screen.offer_pick(&mut self.model, request, path);
         }
         // File → Open Folder… leaves a request; opening is the app's async job.
         if let Some(folder) = self.screen.take_open_request() {
@@ -537,9 +583,8 @@ impl eframe::App for Shell {
         let work_ms = began.elapsed().as_secs_f64() * 1000.0;
         self.hud.record(began, work_ms);
         if self.model.performance_settings().debug_hud {
-            // Left of the Info panel when it is open (280 points wide), never over it.
-            let right = if self.screen.info_visible() { 280.0 } else { 0.0 };
-            self.hud.show(ui.ctx(), &self.bank, current_tier, right);
+            let area = self.screen.photo_area().unwrap_or_else(|| ui.ctx().content_rect());
+            self.hud.show(ui.ctx(), &self.bank, current_tier, area.right_top());
         }
 
         self.frames_painted += 1;
@@ -621,7 +666,9 @@ impl Shell {
                 thumbs: &bank.thumbnails,
                 histogram: current_frame.as_ref().and_then(BestFrame::histogram),
                 display: &bank.displays,
+                previews: &bank.preview_images,
                 failures: &bank.failures,
+                loading: bank.is_loading(current_id),
             };
             screen.show(ui, model, &images);
         });
@@ -665,7 +712,9 @@ impl Shell {
                 thumbs: &bank.thumbnails,
                 histogram: current_frame.as_ref().and_then(BestFrame::histogram),
                 display: &bank.displays,
+                previews: &bank.preview_images,
                 failures: &bank.failures,
+                loading: bank.is_loading(current_id),
             };
             screen.show(ui, model, &images);
         });
@@ -738,7 +787,7 @@ impl DebugHud {
         self.rss
     }
 
-    fn show(&mut self, ctx: &egui::Context, bank: &DecodeBank, tier: &str, right_inset: f32) {
+    fn show(&mut self, ctx: &egui::Context, bank: &DecodeBank, tier: &str, corner: egui::Pos2) {
         let megabytes = |bytes: usize| bytes as f64 / 1_048_576.0;
         let lines = [
             format!("frame   p50 {:5.1}  max {:5.1} ms", percentile(&self.gaps, 0.5), percentile(&self.gaps, 1.0)),
@@ -758,9 +807,10 @@ impl DebugHud {
         ];
         egui::Area::new(egui::Id::unique("debug-hud"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0 - right_inset, 84.0))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(corner + egui::vec2(-12.0, 12.0))
             .show(ctx, |area| {
-                egui::Frame::new().fill(egui::Color32::from_black_alpha(200)).corner_radius(6.0).inner_margin(8.0).show(area, |frame| {
+                egui::Frame::new().fill(egui::Color32::from_black_alpha(200)).inner_margin(8.0).show(area, |frame| {
                     for line in lines {
                         frame.label(egui::RichText::new(line).monospace().size(11.0).color(egui::Color32::from_gray(220)));
                     }
@@ -895,10 +945,12 @@ struct DecodeBank {
     /// The fast navigation previews (the camera's small `PRVW` JPEG), same `Arc` rule. These
     /// carry a histogram, so the Info panel does not blink while the sharp frame lands.
     previews: HashMap<u64, Arc<Frame>>,
+    /// The pixels of `previews` alone, for the surfaces that show many photos at once.
+    preview_images: HashMap<u64, Arc<egui::ColorImage>>,
     /// Display-tier pixels by photo id, kept in step with the pipeline's cache.
     displays: HashMap<u64, Arc<egui::ColorImage>>,
     /// Photos whose display decode failed, with the reason. The pipeline never retries a
-    /// failed key, so without this the loupe would say "decoding…" for ever.
+    /// failed key, so without this the loupe would say "Loading…" for ever.
     failures: HashMap<u64, String>,
     /// When the cursor last moved, so a held arrow key defers the expensive exact develop.
     last_navigation: Instant,
@@ -946,6 +998,7 @@ impl DecodeBank {
             results: receiver,
             thumbnails: HashMap::new(),
             previews: HashMap::new(),
+            preview_images: HashMap::new(),
             displays: HashMap::new(),
             failures: HashMap::new(),
             last_navigation: Instant::now(),
@@ -985,6 +1038,7 @@ impl DecodeBank {
                         if job.tier == Tier::Preview {
                             // The loupe still prefers the display then exact tiers; this is the
                             // frame that appears within one key repeat while those decode.
+                            self.preview_images.insert(job.id.0, Arc::clone(&frame.image));
                             self.previews.insert(job.id.0, Arc::clone(&frame));
                         }
                         if job.tier == Tier::Display {
@@ -1048,6 +1102,7 @@ impl DecodeBank {
         // Display and preview Arcs are views of the pipeline's cache too: drop the ones it evicted.
         self.displays.retain(|id, _| self.pipeline.contains(PhotoId(*id), Tier::Display));
         self.previews.retain(|id, _| self.pipeline.contains(PhotoId(*id), Tier::Preview));
+        self.preview_images.retain(|id, _| self.previews.contains_key(id));
         changed
     }
 
@@ -1086,6 +1141,11 @@ impl DecodeBank {
         } else {
             "none"
         }
+    }
+
+    /// Whether sharper pixels for the photo under the cursor are still on their way.
+    fn is_loading(&self, id: Option<PhotoId>) -> bool {
+        id.is_some_and(|id| self.painted_tier(id) != "exact" && self.pipeline.is_waiting(id, Tier::Display) && !self.failures.contains_key(&id.0))
     }
 
     /// The best frame under the cursor, in sharpness order: the Exact RAW develop, the full
@@ -1199,7 +1259,7 @@ mod tests {
     }
 
     /// A photo the decoder cannot open must say so: the pipeline never retries a failed key,
-    /// so a loupe that waits for pixels would say "decoding…" for ever. The synthetic CR3 has
+    /// so a loupe that waits for pixels would say "Loading…" for ever. The synthetic CR3 has
     /// no embedded JPEG, so its display decode fails for real here.
     #[test]
     fn a_photo_that_cannot_decode_is_reported_not_left_decoding() {

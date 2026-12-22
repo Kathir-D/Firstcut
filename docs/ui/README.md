@@ -7,6 +7,7 @@
 
 | File | What |
 | --- | --- |
+| `design-brief.md` | The rules for v2: type, colour, space, icons, words, and each screen |
 | `finder-gallery-macos27.png` | Finder gallery view, the layout reference (todo.md §9) |
 | `firstcut-wave1-loupe-macos27.png` | Firstcut wave 1, loupe + filmstrip, mock model |
 | `firstcut-wave1-info-panel-macos27.png` | Firstcut wave 1, with the info inspector and the progress HUD |

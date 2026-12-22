@@ -34,6 +34,12 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Native file pickers (M5): NSOpenPanel, IFileDialog and the XDG portal/GTK dialog.
+# The macOS menu bar and the unified title bar. Both are used only by `apps/firstcut` on macOS,
+# and every call the app makes is a safe one.
+muda = { version = "0.22.3", default-features = false }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSToolbar", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2 = "0.6.5"
 rfd = "0.17"
 rusqlite = { version = "0.38", features = ["bundled"] }
 notify = "8"

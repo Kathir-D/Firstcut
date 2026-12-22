@@ -1,4 +1,4 @@
-//! The Finish Cull sheet (todo.md §9.7, docs/contracts/app-model.md).
+//! The Finish sheet (todo.md §9.7, docs/contracts/app-model.md).
 //!
 //! The engine owns the stage machine (`firstcut_engine::finish::FinishStage`); this module only
 //! draws the stage and dispatches `finish.*`. That split is what makes the sheet replayable from
@@ -7,379 +7,503 @@
 //!
 //! The window runs `finish.execute` and `finish.undo` on their own thread, so the sheet has a running
 //! screen with a Stop button. The CLI and the tests get the report straight back.
+//!
+//! The steps are Summary, Choose, Check, then the run and its report. Every step has one default
+//! button on the right that Return presses, except the one that deletes files for good.
 
-use egui::{Color32, RichText};
-use firstcut_engine::finish::{FinishReport, FinishStage, FinishSummary, TYPED_CONFIRMATION, kept_needs_path, unkept_needs_path};
+use std::path::Path;
+
+use egui::{Align, Label, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
+use firstcut_engine::finish::{
+    FileOpKind, FinishOptions, FinishPlan, FinishReport, FinishStage, FinishSummary, KeptAction, TYPED_CONFIRMATION, UnkeptAction, kept_needs_path,
+    unkept_needs_path,
+};
 use firstcut_engine::model::Model;
 use firstcut_engine::registry::dispatch;
 use firstcut_types::Tier;
 use serde_json::{Value as Json, json};
 
-const FOREGROUND: Color32 = Color32::from_rgb(232, 232, 236);
-const DANGER: Color32 = Color32::from_rgb(240, 128, 128);
-const KEEP_GREEN: Color32 = Color32::from_rgb(120, 200, 120);
+use crate::cull::PickRequest;
+use crate::theme::{self, Emphasis, button, dialog_buttons, plural};
+
+const WIDTH: f32 = 560.0;
+/// The lists inside a step scroll, so the buttons stay on screen in the smallest window.
+const LIST_HEIGHT: f32 = 168.0;
+const LIST_ROW: f32 = 20.0;
 
 /// The sheet's transient UI state. Everything durable lives in the engine's `FinishStage`; this
 /// is only what a text field needs between frames.
 #[derive(Default)]
 pub struct FinishSheet {
-    /// The typed confirmation. Cleared whenever a new dry run opens.
+    /// The typed confirmation. Cleared whenever a new check opens.
     typed: String,
+    /// What the run that just started will have done, for the report.
+    ran: Vec<String>,
     last_stage: Option<&'static str>,
 }
 
+/// What a step asked for in this frame.
+#[derive(Default)]
+struct Asked {
+    commands: Vec<(&'static str, Json)>,
+    pick: Option<PickRequest>,
+}
+
+impl Asked {
+    fn command(&mut self, id: &'static str) {
+        self.commands.push((id, Json::Null));
+    }
+}
+
 impl FinishSheet {
-    pub fn show(&mut self, ctx: &egui::Context, model: &mut Model) {
-        let stage = model.finish_stage().clone();
-        if !stage.is_visible() {
+    /// The destination the system panel answered with.
+    pub(crate) fn set_destination(model: &mut Model, path: &str) {
+        let FinishStage::Options { options, .. } = model.finish_stage() else { return };
+        let action = kept_kind_of(&options.kept).id();
+        let _ = dispatch(model, "finish.kept", &json!({ "action": action, "path": path }));
+    }
+
+    pub(crate) fn show(&mut self, ctx: &egui::Context, model: &mut Model) -> Option<PickRequest> {
+        if !model.finish_stage().is_visible() {
             self.last_stage = None;
-            return;
+            return None;
         }
-        if self.last_stage != Some(stage.name()) {
+        let stage = model.finish_stage().clone();
+        // The Return that opened this step must not also press its button.
+        let fresh = self.last_stage != Some(stage.name());
+        if fresh {
             if stage.name() == "dryRun" {
                 self.typed.clear();
             }
             self.last_stage = Some(stage.name());
         }
+        let enter = !fresh && theme::return_pressed(ctx);
 
-        let mut actions: Vec<(&'static str, Json)> = Vec::new();
-        egui::Window::new("Finish Cull")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(620.0)
-            .show(ctx, |window| {
-                window.set_min_width(560.0);
-                window.set_max_width(680.0);
-                match &stage {
-                    FinishStage::Hidden => {}
-                    FinishStage::Confirm => confirm_screen(window, &mut actions),
-                    FinishStage::Summary(summary) => summary_screen(window, summary, &mut actions),
-                    FinishStage::Options { summary, options } => {
-                        options_screen(window, summary, options, &mut actions);
-                    }
-                    FinishStage::DryRun { summary, plan, requires_typed_confirmation, .. } => {
-                        dry_run_screen(window, summary, plan, *requires_typed_confirmation, &mut self.typed, &mut actions);
-                    }
-                    FinishStage::Running { done, total, is_undo, stopping, .. } => {
-                        running_screen(window, (*done, *total), *is_undo, *stopping, &mut actions);
-                    }
-                    FinishStage::Report { summary, report } => report_screen(window, summary, report, &mut actions),
-                    FinishStage::Failed { summary, message } => failed_screen(window, summary, message, &mut actions),
-                }
-            });
+        let mut asked = Asked::default();
+        let title = title(&stage, model.folder_name());
+        theme::dialog(ctx, "finish", WIDTH, &title, |ui| match &stage {
+            FinishStage::Hidden => {}
+            FinishStage::Confirm => confirm_step(ui, enter, &mut asked),
+            FinishStage::Summary(summary) => summary_step(ui, summary, enter, &mut asked),
+            FinishStage::Options { summary, options } => options_step(ui, summary, options, enter, &mut asked),
+            FinishStage::DryRun { summary, plan, requires_typed_confirmation, .. } => {
+                let typed = requires_typed_confirmation.then_some(&mut self.typed);
+                check_step(ui, summary, plan, model.folder(), typed, enter, &mut asked);
+            }
+            FinishStage::Running { done, total, stopping, .. } => running_step(ui, (*done, *total), *stopping, &mut asked),
+            FinishStage::Report { report, .. } => report_step(ui, report, &self.ran, enter, &mut asked),
+            FinishStage::Failed { message, .. } => failed_step(ui, message, enter, &mut asked),
+        });
 
-        for (id, params) in actions {
+        for (id, params) in asked.commands {
+            if id == "finish.execute"
+                && let FinishStage::DryRun { plan, .. } = &stage
+            {
+                self.ran = plan_lines(plan, true);
+            }
             // The sheet is allowed to fail at dispatch (a stale click after the stage moved);
             // the model keeps the reason in `last_error`, which the error alert shows.
             let _ = dispatch(model, id, &params);
         }
+        asked.pick
     }
 }
 
-fn confirm_screen(window: &mut egui::Ui, actions: &mut Vec<(&'static str, Json)>) {
-    window.label(RichText::new("Finish this cull?").strong().color(FOREGROUND));
-    window.add_space(6.0);
-    window.label("First you will see what Finish would do, then choose where the photos go. Nothing is moved, copied or deleted until you confirm the dry run.");
-    window.add_space(12.0);
-    window.horizontal(|row| {
-        if row.button("Cancel").clicked() {
-            actions.push(("finish.cancel", Json::Null));
+fn title(stage: &FinishStage, folder: &str) -> String {
+    match stage {
+        FinishStage::Hidden => String::new(),
+        FinishStage::Confirm => format!("Finish {folder}?"),
+        FinishStage::Summary(_) => format!("Finish {folder}"),
+        FinishStage::Options { .. } => "Choose what happens to the photos".to_string(),
+        FinishStage::DryRun { .. } => "Check before you finish".to_string(),
+        FinishStage::Running { is_undo: true, .. } => "Putting the files back".to_string(),
+        FinishStage::Running { .. } => "Finishing".to_string(),
+        FinishStage::Report { report, .. } => match (report.skipped > 0, report.was_undo, report.is_clean()) {
+            (true, true, _) => "Undo stopped".to_string(),
+            (true, false, _) => "Finish stopped".to_string(),
+            (false, true, _) => "Finish undone".to_string(),
+            (false, false, true) => "Finished".to_string(),
+            (false, false, false) => "Finished, with problems".to_string(),
+        },
+        FinishStage::Failed { .. } => "Finish could not run".to_string(),
+    }
+}
+
+fn paragraph(ui: &mut Ui, text: &str) {
+    ui.add(Label::new(theme::body(text).color(theme::SECONDARY)).wrap());
+}
+
+/// The quiet button at the other end of the row, for an action beside the main path.
+fn side_button(row: &mut Ui, text: &str) -> bool {
+    row.with_layout(Layout::left_to_right(Align::Center), |side| button(side, text, Emphasis::Plain, true).clicked()).inner
+}
+
+fn confirm_step(ui: &mut Ui, enter: bool, asked: &mut Asked) {
+    paragraph(ui, "You choose what happens to the photos and check the list first. No file changes until you confirm that list.");
+    dialog_buttons(ui, |row| {
+        if button(row, "Continue", Emphasis::Default, true).clicked() || enter {
+            asked.command("finish.confirm");
         }
-        if row.button("Continue").clicked() {
-            actions.push(("finish.confirm", Json::Null));
+        if button(row, "Cancel", Emphasis::Plain, true).clicked() {
+            asked.command("finish.cancel");
         }
     });
 }
 
-fn summary_screen(window: &mut egui::Ui, summary: &FinishSummary, actions: &mut Vec<(&'static str, Json)>) {
-    window.label(RichText::new(format!("{} photos in {} batches", summary.total_photos, summary.batch_count)).strong().color(FOREGROUND));
-    window.add_space(8.0);
-    egui::Grid::new("finish-summary-tiers").num_columns(2).spacing([24.0, 4.0]).show(window, |grid| {
-        for tier in Tier::ALL {
-            let color = tier_color(tier);
-            grid.horizontal(|row| {
-                let (rect, _) = row.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                row.painter().circle_filled(rect.center(), 5.0, color);
-                row.label(RichText::new(tier.to_string()).color(FOREGROUND));
-            });
-            grid.label(RichText::new(summary.count(tier).to_string()).monospace().color(if tier == Tier::Keep { FOREGROUND } else { Color32::GRAY }));
-            grid.end_row();
+fn summary_step(ui: &mut Ui, summary: &FinishSummary, enter: bool, asked: &mut Asked) {
+    paragraph(ui, &format!("{} in {}", plural(summary.total_photos, "photo"), plural(summary.batch_count, "batch")));
+    ui.add_space(4.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        count_row(ui, "Kept", summary.kept_count(), 0.0);
+        theme::divider(ui);
+        count_row(ui, "Not kept", summary.unkept_count(), 0.0);
+        for (tier, name) in [(Tier::Good, "Good"), (Tier::Maybe, "Maybe"), (Tier::Unrated, "Unrated"), (Tier::Rejected, "Rejected")] {
+            count_row(ui, name, summary.count(tier), 16.0);
         }
     });
     if summary.unvisited_batches > 0 {
-        window.add_space(10.0);
-        let plural = if summary.unvisited_batches == 1 { "batch was" } else { "batches were" };
-        window.label(
-            RichText::new(format!("{} {} never opened. Photos in them count as not kept.", summary.unvisited_batches, plural))
-                .color(Color32::from_rgb(230, 180, 80)),
-        );
+        ui.add_space(4.0);
+        let verb = if summary.unvisited_batches == 1 { "was" } else { "were" };
+        let text = format!("{} {verb} never opened. The photos in them count as not kept.", plural(summary.unvisited_batches, "batch"));
+        theme::warning(ui, &text, theme::AMBER);
     }
-    window.add_space(10.0);
-    window.label(RichText::new("Only the Keep tier is kept. Originals are never modified until you confirm on the next screens.").small().weak());
-    window.add_space(12.0);
-    window.horizontal(|row| {
-        if row.button("Cancel").clicked() {
-            actions.push(("finish.cancel", Json::Null));
+    dialog_buttons(ui, |row| {
+        if button(row, "Continue", Emphasis::Default, true).clicked() || enter {
+            asked.command("finish.options");
         }
-        if row.button("Choose What Happens Next").clicked() {
-            actions.push(("finish.options", Json::Null));
+        if button(row, "Cancel", Emphasis::Plain, true).clicked() {
+            asked.command("finish.cancel");
         }
-        if summary.can_undo_last && row.button("Undo Last Finish").clicked() {
-            actions.push(("finish.undo", Json::Null));
+        if summary.can_undo_last && side_button(row, "Undo Last Finish") {
+            asked.command("finish.undo");
         }
     });
 }
 
-fn options_screen(
-    window: &mut egui::Ui,
-    summary: &FinishSummary,
-    options: &firstcut_engine::finish::FinishOptions,
-    actions: &mut Vec<(&'static str, Json)>,
-) {
-    window.label(RichText::new(format!("{} kept, {} not kept", summary.kept_count(), summary.unkept_count())).strong().color(FOREGROUND));
-    window.add_space(4.0);
+/// One line of the count table. An indented line is a part of the line above it.
+fn count_row(ui: &mut Ui, name: &str, count: usize, indent: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if indent > 0.0 { 24.0 } else { 30.0 }), Sense::hover());
+    let mut line = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+    let style = |text: String| if indent > 0.0 { theme::body(text).color(theme::SECONDARY) } else { theme::strong(text) };
+    line.add_space(indent);
+    line.label(style(name.to_string()));
+    line.with_layout(Layout::right_to_left(Align::Center), |line| line.label(style(theme::number(count))));
+}
 
-    window.label(RichText::new("NOT KEPT").small().weak());
-    let mut unkept_kind = unkept_kind_of(&options.unkept);
-    let mut folder = match &options.unkept {
-        firstcut_engine::finish::UnkeptAction::MoveToSubfolder(folder) => folder.clone(),
-        _ => "_Not kept".to_string(),
-    };
-    let before = (unkept_kind, folder.clone());
-    for (kind, label) in [
-        (UnkeptKind::MarkRejected, "Mark as rejected in XMP"),
-        (UnkeptKind::Subfolder, "Move to a subfolder"),
-        (UnkeptKind::Trash, "Move to Trash"),
-        (UnkeptKind::Delete, "Delete permanently"),
-        (UnkeptKind::Nothing, "Do nothing"),
-    ] {
-        window.radio_value(&mut unkept_kind, kind, label);
-    }
-    if unkept_kind == UnkeptKind::Subfolder {
-        window.horizontal(|row| {
-            row.label("Subfolder");
-            row.add(egui::TextEdit::singleline(&mut folder).hint_text("_Not kept"));
-        });
-        if folder.trim().is_empty() {
-            window.label(RichText::new("Give the subfolder a name before previewing.").small().color(DANGER));
-        }
-    }
-    if unkept_kind == UnkeptKind::Delete {
-        window.label(RichText::new("A permanent delete cannot be undone.").small().color(DANGER));
-    }
-    if before != (unkept_kind, folder.clone()) {
-        actions.push(("finish.unkept", json!({ "action": unkept_kind.id(), "folder": folder })));
-    }
+fn options_step(ui: &mut Ui, summary: &FinishSummary, options: &FinishOptions, enter: bool, asked: &mut Asked) {
+    let mut unkept = unkept_kind_of(&options.unkept);
+    let mut folder = unkept_folder(&options.unkept);
+    let mut kept = kept_kind_of(&options.kept);
+    let mut path = kept_path(&options.kept);
 
-    window.add_space(8.0);
-    window.label(RichText::new("KEPT").small().weak());
-    let mut kept_kind = kept_kind_of(&options.kept);
-    let mut path = match &options.kept {
-        firstcut_engine::finish::KeptAction::CopyTo(path)
-        | firstcut_engine::finish::KeptAction::MoveTo(path)
-        | firstcut_engine::finish::KeptAction::SplitByTier(path)
-        | firstcut_engine::finish::KeptAction::SplitByStars(path)
-        | firstcut_engine::finish::KeptAction::WriteList(path) => path.clone(),
-        firstcut_engine::finish::KeptAction::None => String::new(),
-    };
-    let before = (kept_kind, path.clone());
-    for (kind, label) in [
-        (KeptKind::None, "Do nothing"),
-        (KeptKind::Copy, "Copy to a folder"),
-        (KeptKind::Move, "Move to a folder"),
-        (KeptKind::SplitTier, "Split by tier"),
-        (KeptKind::SplitStars, "Split by stars"),
-        (KeptKind::List, "Write a list"),
-    ] {
-        window.radio_value(&mut kept_kind, kind, label);
+    ui.add_space(4.0);
+    let (kept_changed, pick) = kept_row(ui, &plural(summary.kept_count(), "kept photo"), &mut kept, &mut path, false);
+    asked.pick = pick;
+    ui.add_space(4.0);
+    let unkept_changed = unkept_row(ui, &format!("{} not kept", theme::number(summary.unkept_count())), &mut unkept, &mut folder);
+    if unkept_changed {
+        asked.commands.push(("finish.unkept", json!({ "action": unkept.id(), "folder": folder })));
     }
-    if kept_kind != KeptKind::None {
-        window.horizontal(|row| {
-            row.label("Destination");
-            row.add(egui::TextEdit::singleline(&mut path).hint_text("Destination path"));
-        });
-        let hint = match kept_kind {
-            KeptKind::Copy | KeptKind::Move => "A relative path is taken from the shoot folder.",
-            KeptKind::List => "The file name for the list.",
-            _ => "The root folder for the split.",
-        };
-        window.label(RichText::new(hint).small().weak());
-        if path.trim().is_empty() {
-            window.label(RichText::new("Give the destination a name before previewing.").small().color(DANGER));
-        }
+    if kept_changed {
+        asked.commands.push(("finish.kept", json!({ "action": kept.id(), "path": path })));
     }
-    if before != (kept_kind, path.clone()) {
-        actions.push(("finish.kept", json!({ "action": kept_kind.id(), "path": path })));
-    }
-
-    window.add_space(12.0);
-    window.horizontal(|row| {
-        if row.button("Back").clicked() {
-            actions.push(("finish.back", Json::Null));
-        }
-        if row.button("Cancel").clicked() {
-            actions.push(("finish.cancel", Json::Null));
-        }
+    dialog_buttons(ui, |row| {
         let ready = options_ready(&options.unkept, &options.kept, &folder, &path);
-        if row.add_enabled(ready, egui::Button::new("Preview")).clicked() {
-            actions.push(("finish.preview", Json::Null));
+        if button(row, "Preview", Emphasis::Default, ready).clicked() || (enter && ready) {
+            asked.command("finish.preview");
+        }
+        if button(row, "Back", Emphasis::Plain, true).clicked() {
+            asked.command("finish.back");
+        }
+        if button(row, "Cancel", Emphasis::Plain, true).clicked() {
+            asked.command("finish.cancel");
         }
     });
 }
 
-fn dry_run_screen(
-    window: &mut egui::Ui,
-    summary: &FinishSummary,
-    plan: &firstcut_engine::finish::FinishPlan,
-    requires_typed_confirmation: bool,
-    typed: &mut String,
-    actions: &mut Vec<(&'static str, Json)>,
-) {
-    window.label(
-        RichText::new(format!("Dry run — {} file operation{}", plan.ops.len(), if plan.ops.len() == 1 { "" } else { "s" }))
-            .strong()
-            .color(FOREGROUND),
-    );
-    window
-        .label(RichText::new(format!("{} kept, {} not kept. Nothing has changed yet.", summary.kept_count(), summary.unkept_count())).small().weak());
+const CHOICE_WIDTH: f32 = 230.0;
 
+/// What happens to the photos that are not kept, with the field the choice needs.
+pub(crate) fn unkept_row(ui: &mut Ui, label: &str, kind: &mut UnkeptKind, folder: &mut String) -> bool {
+    theme::form_row(ui, label, |cell| {
+        let mut changed = theme::choice(cell, "Not kept", CHOICE_WIDTH, kind, &UnkeptKind::ALL.map(|kind| (kind, kind.title())));
+        match kind {
+            UnkeptKind::MarkRejected => {
+                cell.add(Label::new(theme::secondary("Writes a reject into each sidecar (.xmp) file.")).wrap());
+            }
+            UnkeptKind::Subfolder => {
+                changed |= theme::text_field(cell, "Subfolder", folder, "_Not kept", CHOICE_WIDTH).changed();
+                if folder.trim().is_empty() {
+                    cell.label(theme::note("Give the subfolder a name.", theme::RED));
+                }
+            }
+            UnkeptKind::Delete => {
+                cell.label(theme::note("This cannot be undone.", theme::RED));
+            }
+            UnkeptKind::Trash | UnkeptKind::Nothing => {}
+        }
+        changed
+    })
+}
+
+/// What happens to the kept photos, with the destination the choice needs.
+pub(crate) fn kept_row(ui: &mut Ui, label: &str, kind: &mut KeptKind, path: &mut String, defaults: bool) -> (bool, Option<PickRequest>) {
+    theme::form_row(ui, label, |cell| {
+        let mut pick = None;
+        let mut changed = theme::choice(cell, "Kept", CHOICE_WIDTH, kind, &KeptKind::ALL.map(|kind| (kind, kind.title())));
+        if *kind != KeptKind::None {
+            let list = *kind == KeptKind::List;
+            cell.horizontal(|row| {
+                let (name, hint) = if list { ("List file", "kept.txt") } else { ("Destination", "Folder") };
+                changed |= theme::text_field(row, name, path, hint, CHOICE_WIDTH - 16.0).changed();
+                if button(row, "Choose…", Emphasis::Plain, true).clicked() {
+                    pick = Some(match (list, defaults) {
+                        (false, false) => PickRequest::FinishFolder,
+                        (true, false) => PickRequest::FinishList,
+                        (false, true) => PickRequest::DefaultFinishFolder,
+                        (true, true) => PickRequest::DefaultFinishList,
+                    });
+                }
+            });
+            if path.trim().is_empty() && !defaults {
+                let text = if list { "Give the list a file name." } else { "Give the destination folder." };
+                cell.label(theme::note(text, theme::RED));
+            } else {
+                cell.label(theme::secondary("A name without a path goes into the shoot folder."));
+            }
+        }
+        (changed, pick)
+    })
+}
+
+/// The check: what will happen, grouped the way a person says it, then every file.
+fn check_step(
+    ui: &mut Ui,
+    summary: &FinishSummary,
+    plan: &FinishPlan,
+    folder: Option<&Path>,
+    typed: Option<&mut String>,
+    enter: bool,
+    asked: &mut Asked,
+) {
+    paragraph(
+        ui,
+        &format!("{} kept, {} not kept. Nothing has changed yet.", theme::number(summary.kept_count()), theme::number(summary.unkept_count())),
+    );
+    ui.add_space(2.0);
+    if plan.is_empty() {
+        ui.label(theme::body("There is nothing to do with these choices."));
+    }
+    for line in plan_lines(plan, false) {
+        ui.add(Label::new(theme::strong(line)).wrap());
+    }
     if plan.bytes_to_copy > 0 {
-        window.label(RichText::new(format!("{} would be copied.", bytes_label(plan.bytes_to_copy))).small().weak());
+        ui.label(theme::secondary(format!("The copies take {}.", bytes_label(plan.bytes_to_copy))));
     }
     // Bounded, so many warnings (one per photo that was left alone) cannot push the buttons off the
     // window.
     if !plan.warnings.is_empty() {
-        egui::ScrollArea::vertical().id_salt("finish-warnings").max_height(110.0).show(window, |list| {
-            for warning in &plan.warnings {
-                list.label(RichText::new(warning).small().color(Color32::from_rgb(230, 180, 80)));
+        ScrollArea::vertical().id_salt("finish-warnings").max_height(84.0).show(ui, |list| {
+            list.spacing_mut().item_spacing.y = 4.0;
+            // The sheet says this one in its own words, next to the word to type.
+            for warning in plan.warnings.iter().filter(|warning| *warning != "Deleting permanently cannot be undone") {
+                let (text, matters) = readable(warning, folder);
+                if matters {
+                    theme::warning(list, &text, theme::AMBER);
+                } else {
+                    list.add(Label::new(theme::secondary(text)).wrap());
+                }
             }
         });
     }
-    if !plan.is_undoable() {
-        window.label(RichText::new("This run deletes permanently. It cannot be undone.").small().color(DANGER));
+    if !plan.is_empty() {
+        egui::Frame::new().fill(theme::FIELD).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |list| {
+            list.set_width(list.available_width());
+            list.spacing_mut().item_spacing.y = 0.0;
+            let height = if typed.is_some() { LIST_HEIGHT - 60.0 } else { LIST_HEIGHT };
+            ScrollArea::vertical().id_salt("finish-operations").max_height(height).auto_shrink([false, true]).show_rows(
+                list,
+                LIST_ROW,
+                plan.ops.len(),
+                |list, rows| {
+                    for op in plan.ops.get(rows).unwrap_or_default() {
+                        list.horizontal(|line| {
+                            line.set_height(LIST_ROW);
+                            line.label(theme::note(file_name(&op.from), theme::TEXT));
+                            let after = match (&op.to, &op.kind) {
+                                (Some(to), FileOpKind::Move | FileOpKind::Copy) => format!("{} {}", verb(&op.kind), parent_name(to)),
+                                _ => verb(&op.kind).to_string(),
+                            };
+                            line.with_layout(Layout::right_to_left(Align::Center), |line| {
+                                line.add(Label::new(theme::secondary(after)).truncate());
+                            });
+                        });
+                    }
+                },
+            );
+        });
     }
-
-    window.add_space(6.0);
-    egui::ScrollArea::vertical().id_salt("finish-operations").max_height(200.0).show(window, |list| {
-        for line in plan.preview_lines() {
-            list.label(RichText::new(line).monospace().small().color(FOREGROUND));
+    let confirmed = match typed {
+        Some(typed) => {
+            theme::warning(ui, &format!("The files are deleted for good. This cannot be undone. Type {TYPED_CONFIRMATION} to go on."), theme::RED);
+            theme::text_field(ui, "Type DELETE to confirm", typed, TYPED_CONFIRMATION, 160.0).request_focus();
+            Some(typed.clone())
         }
-    });
-
-    if requires_typed_confirmation {
-        window.add_space(8.0);
-        window.label(RichText::new(format!("Type {} to confirm the permanent delete.", TYPED_CONFIRMATION)).color(DANGER));
-        let response = window.add(egui::TextEdit::singleline(typed).hint_text(TYPED_CONFIRMATION));
-        response.request_focus();
-    }
-
-    window.add_space(12.0);
-    window.horizontal(|row| {
-        if row.button("Back").clicked() {
-            actions.push(("finish.back", Json::Null));
-        }
-        if row.button("Cancel").clicked() {
-            actions.push(("finish.cancel", Json::Null));
-        }
-        let confirmed = !requires_typed_confirmation || typed == TYPED_CONFIRMATION;
-        let label = if plan.is_undoable() { "Finish" } else { "Delete Permanently" };
-        let button = if plan.is_undoable() { egui::Button::new(label) } else { egui::Button::new(RichText::new(label).color(DANGER)) };
-        if row.add_enabled(confirmed && !plan.is_empty(), button).clicked() {
-            if requires_typed_confirmation {
-                actions.push(("finish.execute", json!({ "confirm": typed })));
-            } else {
-                actions.push(("finish.execute", Json::Null));
+        None => {
+            if !plan.is_undoable() {
+                theme::warning(ui, "The files are deleted for good. This cannot be undone.", theme::RED);
             }
+            None
+        }
+    };
+    dialog_buttons(ui, |row| {
+        let ready = !plan.is_empty() && confirmed.as_deref().is_none_or(|typed| typed == TYPED_CONFIRMATION);
+        let run = if plan.is_undoable() {
+            button(row, "Finish", Emphasis::Default, ready).clicked() || (enter && ready)
+        } else {
+            // The count is on the button, and Return does not press it.
+            button(row, &format!("Delete {}", plural(summary.unkept_count(), "photo")), Emphasis::Danger, ready).clicked()
+        };
+        if run {
+            asked.commands.push(("finish.execute", confirmed.map_or(Json::Null, |typed| json!({ "confirm": typed }))));
+        }
+        if button(row, "Back", Emphasis::Plain, true).clicked() {
+            asked.command("finish.back");
+        }
+        if button(row, "Cancel", Emphasis::Plain, true).clicked() {
+            asked.command("finish.cancel");
         }
     });
 }
 
-fn running_screen(window: &mut egui::Ui, (done, total): (usize, usize), is_undo: bool, stopping: bool, actions: &mut Vec<(&'static str, Json)>) {
-    window.label(RichText::new(if is_undo { "Putting the files back" } else { "Finishing" }).strong().color(FOREGROUND));
-    window.add_space(6.0);
-    let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
-    window.add(egui::ProgressBar::new(fraction).desired_width(window.available_width()));
-    window.add_space(4.0);
-    let status = if stopping { "Stopping after this file.".to_string() } else { format!("{done} of {total} file operations") };
-    window.label(RichText::new(status).small().weak());
-    window.add_space(12.0);
-    if window.add_enabled(!stopping, egui::Button::new("Stop")).clicked() {
-        actions.push(("finish.cancel", Json::Null));
+/// "Move 1,384 files to “_Not kept”": one line for each kind of work and each folder it goes to.
+/// The counts are files, because a photo can bring its sidecar and its JPEG along.
+fn plan_lines(plan: &FinishPlan, past: bool) -> Vec<String> {
+    let mut groups: Vec<(FileOpKind, String, usize)> = Vec::new();
+    for op in &plan.ops {
+        let place = match (&op.kind, &op.to) {
+            (FileOpKind::Move | FileOpKind::Copy, Some(to)) => parent_name(to),
+            (FileOpKind::WriteList, to) => file_name(to.as_deref().unwrap_or(&op.from)),
+            _ => String::new(),
+        };
+        match groups.iter_mut().find(|(kind, folder, _)| *kind == op.kind && *folder == place) {
+            Some((_, _, count)) => *count += 1,
+            None => groups.push((op.kind.clone(), place, 1)),
+        }
     }
-    window.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    groups
+        .into_iter()
+        .map(|(kind, place, count)| {
+            let files = plural(count, "file");
+            match kind {
+                FileOpKind::Move => format!("{} {files} to “{place}”", if past { "Moved" } else { "Move" }),
+                FileOpKind::Copy => format!("{} {files} to “{place}”", if past { "Copied" } else { "Copy" }),
+                FileOpKind::Trash => format!("{} {files} to the Trash", if past { "Moved" } else { "Move" }),
+                FileOpKind::Delete => format!("{} {files} for good", if past { "Deleted" } else { "Delete" }),
+                FileOpKind::MarkRejected => format!("{} {} as rejected", if past { "Marked" } else { "Mark" }, plural(count, "photo")),
+                FileOpKind::WriteList => format!("{} the list “{place}”", if past { "Wrote" } else { "Write" }),
+            }
+        })
+        .collect()
 }
 
-fn report_screen(window: &mut egui::Ui, summary: &FinishSummary, report: &FinishReport, actions: &mut Vec<(&'static str, Json)>) {
-    let title = match (report.skipped > 0, report.was_undo) {
-        (true, true) => "Undo stopped",
-        (true, false) => "Finish stopped",
-        (false, true) => "Finish undone",
-        (false, false) => "Finished",
-    };
-    window.label(RichText::new(title).strong().color(FOREGROUND));
-    window.add_space(4.0);
-    if report.was_undo {
-        window.label(format!("{} file operation{} reversed.", report.done, if report.done == 1 { "" } else { "s" }));
-    } else {
-        window.label(format!("{} file operation{} done.", report.done, if report.done == 1 { "" } else { "s" }));
+/// A line from the plan as the sheet shows it: paths inside the shoot without the long way to it,
+/// and whether it is a warning or only a fact.
+fn readable(warning: &str, folder: Option<&Path>) -> (String, bool) {
+    let mut text = warning.to_string();
+    if let Some(folder) = folder {
+        text = text.replace(&format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR), "");
     }
-    window.label(RichText::new(format!("{} kept, {} not kept when the run started.", summary.kept_count(), summary.unkept_count())).small().weak());
+    let creates = text.strip_suffix(" does not exist yet, it will be created").map(|name| format!("The folder “{name}” will be created."));
+    let matters = creates.is_none() && !text.starts_with("Kept list: ");
+    (theme::sentence(&creates.unwrap_or(text)), matters)
+}
 
+fn verb(kind: &FileOpKind) -> &'static str {
+    match kind {
+        FileOpKind::Move => "to",
+        FileOpKind::Copy => "copy to",
+        FileOpKind::Trash => "to the Trash",
+        FileOpKind::Delete => "deleted",
+        FileOpKind::MarkRejected => "marked as rejected",
+        FileOpKind::WriteList => "list",
+    }
+}
+
+fn running_step(ui: &mut Ui, (done, total): (usize, usize), stopping: bool, asked: &mut Asked) {
+    ui.add_space(4.0);
+    let (track, response) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let fraction = if total == 0 { 0.0 } else { (done as f32 / total as f32).clamp(0.0, 1.0) };
+    ui.painter().rect_filled(track, 3.0, theme::CONTROL);
+    if fraction > 0.0 {
+        ui.painter().rect_filled(Rect::from_min_max(track.min, pos2(track.left() + track.width() * fraction, track.max.y)), 3.0, theme::BLUE);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Progress"));
+    let status = if stopping { "Stopping after this file…".to_string() } else { format!("{} of {}", theme::number(done), plural(total, "file")) };
+    ui.label(theme::body(status).color(theme::SECONDARY));
+    dialog_buttons(ui, |row| {
+        if button(row, "Stop", Emphasis::Plain, !stopping).clicked() {
+            asked.command("finish.cancel");
+        }
+    });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+}
+
+fn report_step(ui: &mut Ui, report: &FinishReport, ran: &[String], enter: bool, asked: &mut Asked) {
+    let done = report.done as usize;
+    if !report.was_undo && report.is_clean() && report.skipped == 0 && !ran.is_empty() {
+        for line in ran {
+            ui.add(Label::new(theme::body(line.as_str())).wrap());
+        }
+    } else {
+        let verb = if report.was_undo { "put back" } else { "done" };
+        ui.label(theme::body(format!("{} {verb}.", plural(done, "file"))));
+    }
     if report.skipped > 0 {
-        let plural = if report.skipped == 1 { " was" } else { "s were" };
-        window.label(RichText::new(format!("{} file operation{plural} not started. Those files did not move.", report.skipped)).color(FOREGROUND));
-    } else if report.is_clean() {
-        window.label(RichText::new("Everything went through.").color(KEEP_GREEN));
+        let skipped = report.skipped;
+        let verb = if skipped == 1 { "was" } else { "were" };
+        paragraph(ui, &format!("{} {verb} not started and did not change.", plural(skipped, "file")));
     }
     if !report.is_clean() {
-        window.label(
-            RichText::new(format!(
-                "{} file{} could not be handled and {} left alone:",
-                report.failed.len(),
-                if report.failed.len() == 1 { "" } else { "s" },
-                if report.failed.len() == 1 { "was" } else { "were" }
-            ))
-            .color(DANGER),
-        );
-        egui::ScrollArea::vertical().max_height(150.0).show(window, |list| {
+        let verb = if report.failed.len() == 1 { "was" } else { "were" };
+        theme::warning(ui, &format!("{} could not be changed and {verb} left alone:", plural(report.failed.len(), "file")), theme::RED);
+        ScrollArea::vertical().max_height(LIST_HEIGHT).show(ui, |list| {
             for (path, reason) in &report.failed {
-                list.label(RichText::new(file_name(path)).color(FOREGROUND));
-                list.label(RichText::new(reason).small().weak());
+                list.vertical(|item| {
+                    item.spacing_mut().item_spacing.y = 1.0;
+                    item.label(theme::body(file_name(path)));
+                    item.add(Label::new(theme::secondary(reason.as_str())).wrap());
+                });
             }
         });
     }
     if !report.was_undo && !report.undoable {
-        window.label(RichText::new("This run included a permanent delete, so it cannot be undone.").small().color(DANGER));
+        paragraph(ui, "This run deleted files for good, so it cannot be undone.");
     }
-
-    window.add_space(12.0);
-    window.horizontal(|row| {
-        if report.undoable && !report.was_undo && row.button("Undo Finish").clicked() {
-            actions.push(("finish.undo", Json::Null));
+    dialog_buttons(ui, |row| {
+        if button(row, "Done", Emphasis::Default, true).clicked() || enter {
+            asked.command("finish.cancel");
         }
-        if row.button("Done").clicked() {
-            actions.push(("finish.cancel", Json::Null));
+        if report.undoable && !report.was_undo && side_button(row, "Undo Finish") {
+            asked.command("finish.undo");
         }
     });
 }
 
-fn failed_screen(window: &mut egui::Ui, _summary: &FinishSummary, message: &str, actions: &mut Vec<(&'static str, Json)>) {
-    window.label(RichText::new("Finish could not run").strong().color(DANGER));
-    window.add_space(4.0);
-    window.label(RichText::new(message).color(FOREGROUND));
-    window.add_space(12.0);
-    window.horizontal(|row| {
-        if row.button("Back to Options").clicked() {
-            actions.push(("finish.back", Json::Null));
+fn failed_step(ui: &mut Ui, message: &str, enter: bool, asked: &mut Asked) {
+    ui.add(Label::new(RichText::new(theme::sentence(message)).font(theme::regular(theme::BODY)).color(theme::TEXT)).wrap());
+    dialog_buttons(ui, |row| {
+        if button(row, "Back", Emphasis::Default, true).clicked() || enter {
+            asked.command("finish.back");
         }
-        if row.button("Close").clicked() {
-            actions.push(("finish.cancel", Json::Null));
+        if button(row, "Close", Emphasis::Plain, true).clicked() {
+            asked.command("finish.cancel");
         }
     });
 }
 
-// ── action helpers, shared with Settings → General ───────────────────────────────────────────
+// ---- the choices, shared with Settings ------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnkeptKind {
@@ -391,6 +515,9 @@ pub(crate) enum UnkeptKind {
 }
 
 impl UnkeptKind {
+    pub(crate) const ALL: [UnkeptKind; 5] =
+        [UnkeptKind::Nothing, UnkeptKind::MarkRejected, UnkeptKind::Subfolder, UnkeptKind::Trash, UnkeptKind::Delete];
+
     pub(crate) fn id(self) -> &'static str {
         match self {
             UnkeptKind::MarkRejected => "markRejected",
@@ -403,21 +530,21 @@ impl UnkeptKind {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            UnkeptKind::MarkRejected => "Mark as rejected in XMP",
+            UnkeptKind::MarkRejected => "Mark as rejected",
             UnkeptKind::Subfolder => "Move to a subfolder",
             UnkeptKind::Trash => "Move to Trash",
             UnkeptKind::Delete => "Delete permanently",
-            UnkeptKind::Nothing => "Do nothing",
+            UnkeptKind::Nothing => "Leave in place",
         }
     }
 
-    pub(crate) fn apply(self, folder: &str) -> firstcut_engine::finish::UnkeptAction {
+    pub(crate) fn apply(self, folder: &str) -> UnkeptAction {
         match self {
-            UnkeptKind::MarkRejected => firstcut_engine::finish::UnkeptAction::MarkRejectedInXmp,
-            UnkeptKind::Subfolder => firstcut_engine::finish::UnkeptAction::MoveToSubfolder(folder.to_string()),
-            UnkeptKind::Trash => firstcut_engine::finish::UnkeptAction::MoveToTrash,
-            UnkeptKind::Delete => firstcut_engine::finish::UnkeptAction::DeletePermanently,
-            UnkeptKind::Nothing => firstcut_engine::finish::UnkeptAction::Nothing,
+            UnkeptKind::MarkRejected => UnkeptAction::MarkRejectedInXmp,
+            UnkeptKind::Subfolder => UnkeptAction::MoveToSubfolder(folder.to_string()),
+            UnkeptKind::Trash => UnkeptAction::MoveToTrash,
+            UnkeptKind::Delete => UnkeptAction::DeletePermanently,
+            UnkeptKind::Nothing => UnkeptAction::Nothing,
         }
     }
 }
@@ -433,6 +560,8 @@ pub(crate) enum KeptKind {
 }
 
 impl KeptKind {
+    pub(crate) const ALL: [KeptKind; 6] = [KeptKind::None, KeptKind::Copy, KeptKind::Move, KeptKind::SplitTier, KeptKind::SplitStars, KeptKind::List];
+
     pub(crate) fn id(self) -> &'static str {
         match self {
             KeptKind::None => "none",
@@ -446,84 +575,79 @@ impl KeptKind {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            KeptKind::None => "Do nothing",
+            KeptKind::None => "Leave in place",
             KeptKind::Copy => "Copy to a folder",
             KeptKind::Move => "Move to a folder",
-            KeptKind::SplitTier => "Split by tier",
-            KeptKind::SplitStars => "Split by stars",
-            KeptKind::List => "Write a list",
+            KeptKind::SplitTier => "Move to a “Keep” folder",
+            KeptKind::SplitStars => "Move to a folder per star rating",
+            KeptKind::List => "Write a list of the files",
         }
     }
 
-    pub(crate) fn apply(self, path: &str) -> firstcut_engine::finish::KeptAction {
+    pub(crate) fn apply(self, path: &str) -> KeptAction {
         match self {
-            KeptKind::None => firstcut_engine::finish::KeptAction::None,
-            KeptKind::Copy => firstcut_engine::finish::KeptAction::CopyTo(path.to_string()),
-            KeptKind::Move => firstcut_engine::finish::KeptAction::MoveTo(path.to_string()),
-            KeptKind::SplitTier => firstcut_engine::finish::KeptAction::SplitByTier(path.to_string()),
-            KeptKind::SplitStars => firstcut_engine::finish::KeptAction::SplitByStars(path.to_string()),
-            KeptKind::List => firstcut_engine::finish::KeptAction::WriteList(path.to_string()),
+            KeptKind::None => KeptAction::None,
+            KeptKind::Copy => KeptAction::CopyTo(path.to_string()),
+            KeptKind::Move => KeptAction::MoveTo(path.to_string()),
+            KeptKind::SplitTier => KeptAction::SplitByTier(path.to_string()),
+            KeptKind::SplitStars => KeptAction::SplitByStars(path.to_string()),
+            KeptKind::List => KeptAction::WriteList(path.to_string()),
         }
     }
 }
 
-pub(crate) fn unkept_kind_of(action: &firstcut_engine::finish::UnkeptAction) -> UnkeptKind {
+pub(crate) fn unkept_kind_of(action: &UnkeptAction) -> UnkeptKind {
     match action {
-        firstcut_engine::finish::UnkeptAction::MarkRejectedInXmp => UnkeptKind::MarkRejected,
-        firstcut_engine::finish::UnkeptAction::MoveToSubfolder(_) => UnkeptKind::Subfolder,
-        firstcut_engine::finish::UnkeptAction::MoveToTrash => UnkeptKind::Trash,
-        firstcut_engine::finish::UnkeptAction::DeletePermanently => UnkeptKind::Delete,
-        firstcut_engine::finish::UnkeptAction::Nothing => UnkeptKind::Nothing,
+        UnkeptAction::MarkRejectedInXmp => UnkeptKind::MarkRejected,
+        UnkeptAction::MoveToSubfolder(_) => UnkeptKind::Subfolder,
+        UnkeptAction::MoveToTrash => UnkeptKind::Trash,
+        UnkeptAction::DeletePermanently => UnkeptKind::Delete,
+        UnkeptAction::Nothing => UnkeptKind::Nothing,
     }
 }
 
-pub(crate) fn kept_kind_of(action: &firstcut_engine::finish::KeptAction) -> KeptKind {
+pub(crate) fn kept_kind_of(action: &KeptAction) -> KeptKind {
     match action {
-        firstcut_engine::finish::KeptAction::None => KeptKind::None,
-        firstcut_engine::finish::KeptAction::CopyTo(_) => KeptKind::Copy,
-        firstcut_engine::finish::KeptAction::MoveTo(_) => KeptKind::Move,
-        firstcut_engine::finish::KeptAction::SplitByTier(_) => KeptKind::SplitTier,
-        firstcut_engine::finish::KeptAction::SplitByStars(_) => KeptKind::SplitStars,
-        firstcut_engine::finish::KeptAction::WriteList(_) => KeptKind::List,
+        KeptAction::None => KeptKind::None,
+        KeptAction::CopyTo(_) => KeptKind::Copy,
+        KeptAction::MoveTo(_) => KeptKind::Move,
+        KeptAction::SplitByTier(_) => KeptKind::SplitTier,
+        KeptAction::SplitByStars(_) => KeptKind::SplitStars,
+        KeptAction::WriteList(_) => KeptKind::List,
     }
 }
 
 /// The folder text for an unkept action, or v1's default when it is not a subfolder.
-pub(crate) fn unkept_folder(action: &firstcut_engine::finish::UnkeptAction) -> String {
+pub(crate) fn unkept_folder(action: &UnkeptAction) -> String {
     match action {
-        firstcut_engine::finish::UnkeptAction::MoveToSubfolder(folder) => folder.clone(),
+        UnkeptAction::MoveToSubfolder(folder) => folder.clone(),
         _ => "_Not kept".to_string(),
     }
 }
 
 /// The path text for a kept action, or empty for `None`.
-pub(crate) fn kept_path(action: &firstcut_engine::finish::KeptAction) -> String {
+pub(crate) fn kept_path(action: &KeptAction) -> String {
     match action {
-        firstcut_engine::finish::KeptAction::None => String::new(),
-        firstcut_engine::finish::KeptAction::CopyTo(path)
-        | firstcut_engine::finish::KeptAction::MoveTo(path)
-        | firstcut_engine::finish::KeptAction::SplitByTier(path)
-        | firstcut_engine::finish::KeptAction::SplitByStars(path)
-        | firstcut_engine::finish::KeptAction::WriteList(path) => path.clone(),
+        KeptAction::None => String::new(),
+        KeptAction::CopyTo(path)
+        | KeptAction::MoveTo(path)
+        | KeptAction::SplitByTier(path)
+        | KeptAction::SplitByStars(path)
+        | KeptAction::WriteList(path) => path.clone(),
     }
 }
 
-fn options_ready(unkept: &firstcut_engine::finish::UnkeptAction, kept: &firstcut_engine::finish::KeptAction, folder: &str, path: &str) -> bool {
+fn options_ready(unkept: &UnkeptAction, kept: &KeptAction, folder: &str, path: &str) -> bool {
     (!unkept_needs_path(unkept) || !folder.trim().is_empty()) && (!kept_needs_path(kept) || !path.trim().is_empty())
-}
-
-fn tier_color(tier: Tier) -> Color32 {
-    match tier {
-        Tier::Keep => KEEP_GREEN,
-        Tier::Good => Color32::from_rgb(220, 200, 90),
-        Tier::Maybe => Color32::from_rgb(220, 150, 80),
-        Tier::Unrated => Color32::GRAY,
-        Tier::Rejected => DANGER,
-    }
 }
 
 fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned())
+}
+
+/// The name of the folder a file goes into.
+fn parent_name(path: &str) -> String {
+    Path::new(path).parent().and_then(Path::file_name).map_or_else(|| "/".to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 fn bytes_label(bytes: u64) -> String {

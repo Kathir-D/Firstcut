@@ -1,32 +1,33 @@
-//! Settings → General / Keyboard / Viewer / Metadata / Performance (todo.md §9.7).
+//! Settings: General, Keyboard, Viewer, Metadata and Performance (todo.md §9.7).
 //!
-//! A window over whichever phase is showing, opened with ⌘, or File → Settings…, the same place
-//! v1 put it. Every control applies immediately and persists through the model's setters, which
-//! write `settings.json` in one temp-file-and-rename; there is no OK/Cancel, exactly like v1's
-//! live settings. The engine owns every value and every save — this module only draws the shapes
-//! and calls the setter for the half it changed.
+//! Every control applies immediately and persists through the model's setters, which write
+//! `settings.json` in one temp-file-and-rename; there is no OK or Cancel, only Done. The engine
+//! owns every value and every save — this module only draws the shapes and calls the setter for
+//! the half it changed.
 //!
-//! Keyboard is the keymap editor: click a chord to record a new one, or import/export the file.
-//! The map itself lives in `firstcut-engine::keymap`; this screen only asks it for what is bound
-//! and hands the recorded chord back through the model.
+//! Keyboard is the keymap editor: click a key to record a new one, or import and export the
+//! file. The map itself lives in `firstcut-engine::keymap`; this screen only asks it for what is
+//! bound and hands the recorded chord back through the model.
 
-use std::path::PathBuf;
+use std::path::Path;
 
-use egui::{Color32, RichText};
-use firstcut_engine::model::Model;
-use firstcut_engine::registry::REGISTRY;
+use egui::{Align, Align2, Color32, Label, Layout, Role, ScrollArea, Sense, Ui, WidgetInfo, vec2};
+use firstcut_engine::keymap::ModeName;
+use firstcut_engine::model::{ArrowBehavior, EnteringBatchBehavior, Model};
 use firstcut_engine::settings::{InfoFieldJson, KeepMappingJson, MetadataJson, PerformanceJson};
 use firstcut_types::RatingMode;
 
-use crate::cull::{VIEW_COMMANDS, chord_from_event, command_description};
-use crate::finish_sheet::{KeptKind, UnkeptKind, kept_kind_of, kept_path, unkept_folder, unkept_kind_of};
+use crate::cull::PickRequest;
+use crate::finish_sheet::{kept_kind_of, kept_path, kept_row, unkept_folder, unkept_kind_of, unkept_row};
+use crate::input::chord_from_event;
+use crate::shortcuts::{GROUPS, command_title};
+use crate::theme::{self, Emphasis, button, check, choice, form_row, icon, slider};
 
-const FOREGROUND: Color32 = Color32::from_rgb(232, 232, 236);
-const ACCENT: Color32 = Color32::from_rgb(244, 200, 0);
+const WIDTH: f32 = 660.0;
 
 /// The declaration order of `InfoFieldJson` (v1's Set is written back in this order, not a hash
 /// order). The checkboxes follow it too, so the screen and the file agree.
-const INFO_FIELDS: [InfoFieldJson; 20] = [
+pub(crate) const INFO_FIELDS: [InfoFieldJson; 20] = [
     InfoFieldJson::FileName,
     InfoFieldJson::CaptureTime,
     InfoFieldJson::Camera,
@@ -59,49 +60,30 @@ enum SettingsTab {
     Performance,
 }
 
-impl SettingsTab {
-    const ALL: [SettingsTab; 5] = [SettingsTab::General, SettingsTab::Keyboard, SettingsTab::Viewer, SettingsTab::Metadata, SettingsTab::Performance];
+const TABS: [(SettingsTab, &str, char); 5] = [
+    (SettingsTab::General, "General", icon::GENERAL),
+    (SettingsTab::Keyboard, "Keyboard", icon::KEYBOARD),
+    (SettingsTab::Viewer, "Viewer", icon::VIEWER),
+    (SettingsTab::Metadata, "Metadata", icon::METADATA),
+    (SettingsTab::Performance, "Performance", icon::PERFORMANCE),
+];
 
-    fn title(self) -> &'static str {
-        match self {
-            SettingsTab::General => "General",
-            SettingsTab::Keyboard => "Keyboard",
-            SettingsTab::Viewer => "Viewer",
-            SettingsTab::Metadata => "Metadata",
-            SettingsTab::Performance => "Performance",
-        }
-    }
-}
-
-/// One command waiting for the next chord. `label` is what the banner names.
+/// One command waiting for the next chord.
+#[derive(Clone, PartialEq, Eq)]
 struct Recording {
     command: String,
     argument: Option<i64>,
-    label: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeymapDialog {
-    Import,
-    Export,
-}
-
-/// The window's own state: visible, which tab, and the recorder/dialog in flight. Every value it
-/// shows comes from the model each frame, so an external change (the CLI, a menu action) cannot
-/// leave it stale.
+/// The window's own state: visible, which tab, and the recorder in flight. Every value it shows
+/// comes from the model each frame, so an external change (the CLI, a menu action) cannot leave
+/// it stale.
+#[derive(Default)]
 pub(crate) struct SettingsScreen {
     pub(crate) visible: bool,
     tab: SettingsTab,
     recording: Option<Recording>,
-    keymap_dialog: Option<KeymapDialog>,
-    keymap_path: String,
     status: Option<String>,
-}
-
-impl Default for SettingsScreen {
-    fn default() -> Self {
-        Self { visible: false, tab: SettingsTab::General, recording: None, keymap_dialog: None, keymap_path: String::new(), status: None }
-    }
 }
 
 impl SettingsScreen {
@@ -111,435 +93,391 @@ impl SettingsScreen {
         self.recording.is_some()
     }
 
-    pub(crate) fn show(&mut self, ctx: &egui::Context, model: &mut Model) {
-        if !self.visible {
-            self.recording = None;
-            self.keymap_dialog = None;
-            return;
-        }
-
-        // The recorder reads the frame's key events before anything else; a key event cannot
-        // also reach the culling screen (route_keys is gated on Settings being visible).
-        if self.recording.is_some() {
-            let pressed = ctx.input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
-                    _ => None,
-                })
-            });
-            if let Some((key, modifiers)) = pressed {
-                if key == egui::Key::Escape {
-                    self.recording = None;
-                    self.status = Some("Recording cancelled".to_string());
-                } else if let Some(chord) = chord_from_event(key, modifiers)
-                    && let Some(recording) = self.recording.take()
-                {
-                    self.status = Some(match model.rebind_keymap(&recording.command, recording.argument, &chord) {
-                        Ok(()) => format!("{} is now {}", recording.label, chord.display()),
-                        Err(err) => err,
-                    });
-                }
-            }
-        }
-
-        let mut open = self.visible;
-        egui::Window::new("Settings")
-            .collapsible(false)
-            .resizable(false)
-            .default_width(660.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .open(&mut open)
-            .show(ctx, |window| {
-                window.horizontal(|row| {
-                    for tab in SettingsTab::ALL {
-                        if row.selectable_label(self.tab == tab, tab.title()).clicked() {
-                            self.tab = tab;
-                        }
-                    }
-                });
-                window.separator();
-                egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]).show(window, |body| match self.tab {
-                    SettingsTab::General => general_tab(body, model),
-                    SettingsTab::Keyboard => self.keyboard_tab(body, model),
-                    SettingsTab::Viewer => viewer_tab(body, model),
-                    SettingsTab::Metadata => metadata_tab(body, model),
-                    SettingsTab::Performance => performance_tab(body, model),
-                });
-            });
-        if !open {
-            self.recording = None;
-            self.keymap_dialog = None;
-        }
-        self.visible = open;
-        self.keymap_dialog_window(ctx, model);
+    /// The default destination the system panel answered with.
+    pub(crate) fn set_destination(model: &mut Model, path: &str) {
+        let mut general = model.settings().clone();
+        general.finish_kept = kept_kind_of(&general.finish_kept).apply(path);
+        model.set_general_settings(general);
     }
 
-    /// The Keyboard tab: one row per live binding, plus a row for every command that has no
-    /// key yet. Clicking the chord (or "Record") arms the recorder; the next non-modifier key
-    /// becomes the new chord. Escape cancels without changing anything.
-    fn keyboard_tab(&mut self, body: &mut egui::Ui, model: &mut Model) {
+    pub(crate) fn import_keymap(&mut self, model: &mut Model, path: &Path) {
+        self.status = Some(match model.import_keymap(path) {
+            Ok(()) => format!("Imported {}", path.display()),
+            Err(err) => err,
+        });
+    }
+
+    pub(crate) fn export_keymap(&mut self, model: &mut Model, path: &Path) {
+        self.status = Some(match model.export_keymap(path) {
+            Ok(()) => format!("Exported {}", path.display()),
+            Err(err) => err,
+        });
+    }
+
+    pub(crate) fn show(&mut self, ctx: &egui::Context, model: &mut Model) -> Option<PickRequest> {
+        if !self.visible {
+            self.recording = None;
+            self.status = None;
+            return None;
+        }
+        let recorded = self.record(ctx, model);
+        let mut pick = None;
+        let done = theme::dialog(ctx, "settings", WIDTH, "", |ui| {
+            self.tab_row(ui);
+            theme::divider(ui);
+            // One height for every tab, so the window does not jump when the tab changes.
+            let height = (ctx.content_rect().height() - 220.0).clamp(160.0, 420.0);
+            ScrollArea::vertical().id_salt(("settings", self.tab as u8)).max_height(height).min_scrolled_height(height).auto_shrink(false).show(
+                ui,
+                |body| {
+                    body.set_min_height(height);
+                    body.add_space(8.0);
+                    body.spacing_mut().item_spacing.y = 10.0;
+                    pick = match self.tab {
+                        SettingsTab::General => general_tab(body, model),
+                        SettingsTab::Keyboard => self.keyboard_tab(body, model),
+                        SettingsTab::Viewer => viewer_tab(body, model),
+                        SettingsTab::Metadata => metadata_tab(body, model),
+                        SettingsTab::Performance => performance_tab(body, model),
+                    };
+                    body.add_space(8.0);
+                },
+            );
+            theme::dialog_buttons(ui, |row| button(row, "Done", Emphasis::Default, true).clicked())
+        });
+        if done || (!recorded && self.recording.is_none() && theme::return_pressed(ctx)) {
+            self.visible = false;
+        }
+        pick
+    }
+
+    /// The recorder reads the frame's key events before anything else. True when it used one.
+    fn record(&mut self, ctx: &egui::Context, model: &mut Model) -> bool {
+        if self.recording.is_none() {
+            return false;
+        }
+        let pressed = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        let Some((key, modifiers)) = pressed else { return false };
+        if key == egui::Key::Escape {
+            self.recording = None;
+        } else if let Some(chord) = chord_from_event(key, modifiers)
+            && let Some(recording) = self.recording.take()
+        {
+            self.status = Some(match model.rebind_keymap(&recording.command, recording.argument, &chord) {
+                Ok(()) => format!("{} is now {}", command_title(&recording.command, recording.argument), theme::chord_text(ctx, &chord)),
+                Err(err) => err,
+            });
+        }
+        true
+    }
+
+    fn tab_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|row| {
+            row.spacing_mut().item_spacing.x = 4.0;
+            for (tab, title, glyph) in TABS {
+                let (rect, response) = row.allocate_exact_size(vec2(92.0, 48.0), Sense::click());
+                let on = self.tab == tab;
+                if on || response.hovered() {
+                    row.painter().rect_filled(rect, 6.0, if on { theme::PLATE } else { theme::CONTROL });
+                }
+                let color = if on { Color32::WHITE } else { theme::TEXT };
+                row.painter().text(rect.center_top() + vec2(0.0, 16.0), Align2::CENTER_CENTER, glyph, theme::icon_font(18.0), color);
+                row.painter().text(rect.center_bottom() - vec2(0.0, 12.0), Align2::CENTER_CENTER, title, theme::regular(theme::SMALL), color);
+                if response.has_focus() {
+                    row.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.5, theme::TEXT), egui::StrokeKind::Inside);
+                }
+                response.widget_info(|| WidgetInfo::selected(Role::Button, true, on, title));
+                if response.clicked() {
+                    self.tab = tab;
+                    self.recording = None;
+                    self.status = None;
+                }
+            }
+        });
+    }
+
+    /// The Keyboard tab: every command with its keys. A click on a key records a new one; the
+    /// next key pressed becomes it. Escape cancels without a change.
+    fn keyboard_tab(&mut self, body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
+        let mut pick = None;
         body.horizontal(|row| {
-            if row.button("Import…").clicked() {
-                self.keymap_path = model.keymap_path().map(|path| path.display().to_string()).unwrap_or_default();
-                self.keymap_dialog = Some(KeymapDialog::Import);
+            row.label(match (&self.recording, &self.status) {
+                (Some(recording), _) => {
+                    theme::body(format!("Press the new key for “{}”. Escape cancels.", command_title(&recording.command, recording.argument)))
+                }
+                (None, Some(status)) => theme::body(status),
+                (None, None) => theme::body("Click a key to change it.").color(theme::SECONDARY),
+            });
+        });
+        let mut record = None;
+        body.spacing_mut().item_spacing.y = 0.0;
+        for group in GROUPS {
+            body.add_space(12.0);
+            body.label(theme::strong(group.title));
+            body.add_space(4.0);
+            for (command, argument) in group.rows.iter().flat_map(|line| line.keys) {
+                // A new key replaces every key of the command, so they are one button.
+                let bindings = model.keymap().bindings.iter().filter(|binding| binding.command == *command && binding.argument == *argument);
+                let mut mode = None;
+                let mut chords: Vec<String> = Vec::new();
+                for binding in bindings {
+                    mode = match binding.modes.as_deref() {
+                        Some([ModeName::Stars]) => Some("Stars"),
+                        Some([ModeName::Keep]) => Some("Keep"),
+                        _ => None,
+                    };
+                    let chord = theme::chord_text(body.ctx(), &binding.chord());
+                    if !chords.contains(&chord) {
+                        chords.push(chord);
+                    }
+                }
+                let this = Recording { command: (*command).to_string(), argument: *argument };
+                let title = command_title(command, *argument);
+                let recording = self.recording.as_ref() == Some(&this);
+                body.allocate_ui_with_layout(vec2(body.available_width() - 12.0, 28.0), Layout::left_to_right(Align::Center), |line| {
+                    line.label(theme::body(title.as_str()));
+                    if let Some(mode) = mode.filter(|mode| !title.contains(mode)) {
+                        line.label(theme::secondary(format!("in {mode} mode")));
+                    }
+                    line.with_layout(Layout::right_to_left(Align::Center), |line| {
+                        let keys = if chords.is_empty() { "no key".to_string() } else { chords.join(" or ") };
+                        let shown = match (recording, chords.is_empty()) {
+                            (true, _) => "Press a key",
+                            (false, true) => "Add key",
+                            (false, false) => keys.as_str(),
+                        };
+                        if key_button(line, shown, &format!("{title}: {keys}"), !chords.is_empty(), recording) {
+                            record = Some(this);
+                        }
+                    });
+                });
             }
-            if row.button("Export…").clicked() {
-                self.keymap_path =
-                    model.keymap_path().map(|path| path.with_file_name("keymap-export.json").display().to_string()).unwrap_or_default();
-                self.keymap_dialog = Some(KeymapDialog::Export);
+        }
+        body.add_space(16.0);
+        body.horizontal(|row| {
+            if button(row, "Import…", Emphasis::Plain, true).clicked() {
+                pick = Some(PickRequest::KeymapImport);
             }
-            if row.button("Reset All").clicked() {
+            if button(row, "Export…", Emphasis::Plain, true).clicked() {
+                pick = Some(PickRequest::KeymapExport);
+            }
+            if button(row, "Restore Defaults", Emphasis::Plain, true).clicked() {
                 self.status = Some(match model.reset_keymap() {
-                    Ok(()) => "Every shortcut is back to its default".to_string(),
+                    Ok(()) => "Every key is back to its default.".to_string(),
                     Err(err) => err,
                 });
             }
         });
-        body.add_space(4.0);
-        body.label(
-            RichText::new("Click a shortcut to record a new one. Changes apply immediately and are written to your keymap.json; a key already in use is taken over.")
-                .small()
-                .weak(),
-        );
-        if let Some(recording) = &self.recording {
-            body.add_space(4.0);
-            body.label(RichText::new(format!("Press the new shortcut for {} — Escape cancels.", recording.label)).color(ACCENT));
-        } else if let Some(status) = &self.status {
-            body.add_space(4.0);
-            body.label(RichText::new(status).small().weak());
-        }
-        body.separator();
-
-        struct Row {
-            command: String,
-            argument: Option<i64>,
-            label: String,
-            chord: Option<String>,
-        }
-
-        let mut rows: Vec<Row> = Vec::new();
-        let mut seen: Vec<(String, Option<i64>)> = Vec::new();
-        for binding in model.keymap().bindings.clone() {
-            let mut label = binding_label(&binding.command, binding.argument);
-            if let Some(modes) = &binding.modes {
-                let names = modes
-                    .iter()
-                    .map(|mode| match mode {
-                        firstcut_engine::keymap::ModeName::Stars => "Stars",
-                        firstcut_engine::keymap::ModeName::Keep => "Keep",
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" / ");
-                label.push_str(&format!(" — {names} mode"));
-            }
-            seen.push((binding.command.clone(), binding.argument));
-            let chord = Some(binding.chord().display());
-            rows.push(Row { command: binding.command, argument: binding.argument, label, chord });
-        }
-        for (id, description) in REGISTRY.iter().map(|command| (command.id, command.description)).chain(VIEW_COMMANDS.iter().copied()) {
-            if id.starts_with("engine.") || seen.iter().any(|(command, _)| command == id) {
-                continue;
-            }
-            // A command that takes an argument cannot be offered without one; the bindings
-            // above already carry every argument the shipped map uses.
-            if REGISTRY.iter().any(|command| command.id == id && !command.params.is_empty()) {
-                continue;
-            }
-            rows.push(Row { command: id.to_string(), argument: None, label: description.to_string(), chord: None });
-        }
-
-        let mut record: Option<(String, Option<i64>, String)> = None;
-        for row in rows {
-            body.horizontal_wrapped(|line| {
-                let text = row.chord.clone().unwrap_or_else(|| "Record".to_string());
-                let button = egui::Button::new(RichText::new(text).monospace().small().color(ACCENT));
-                if line.add(button).on_hover_text("Click to record a new shortcut").clicked() {
-                    record = Some((row.command.clone(), row.argument, row.label.clone()));
-                }
-                line.add(egui::Label::new(RichText::new(row.label.clone()).small().color(FOREGROUND)).wrap());
-            });
-            body.add_space(2.0);
-        }
-        if let Some((command, argument, label)) = record {
-            self.recording = Some(Recording { command, argument, label });
+        if record.is_some() {
+            self.recording = record;
             self.status = None;
         }
-    }
-
-    fn keymap_dialog_window(&mut self, ctx: &egui::Context, model: &mut Model) {
-        let Some(dialog) = self.keymap_dialog else {
-            return;
-        };
-        let mut open = true;
-        let mut submit = false;
-        let mut cancel = false;
-        let title = match dialog {
-            KeymapDialog::Import => "Import Keymap",
-            KeymapDialog::Export => "Export Keymap",
-        };
-        egui::Window::new(title).collapsible(false).resizable(false).open(&mut open).show(ctx, |window| {
-            window.label(
-                RichText::new(match dialog {
-                    KeymapDialog::Import => "A keymap.json from another Firstcut, or an exported copy.",
-                    KeymapDialog::Export => "Writes the shortcuts this app actually runs, defaults included.",
-                })
-                .small()
-                .weak(),
-            );
-            window.add(egui::TextEdit::singleline(&mut self.keymap_path).desired_width(420.0));
-            window.horizontal(|row| {
-                if row
-                    .button(match dialog {
-                        KeymapDialog::Import => "Import",
-                        KeymapDialog::Export => "Export",
-                    })
-                    .clicked()
-                {
-                    submit = true;
-                }
-                if row.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if submit {
-            let path = PathBuf::from(self.keymap_path.trim());
-            let outcome = match dialog {
-                KeymapDialog::Import => model.import_keymap(&path),
-                KeymapDialog::Export => model.export_keymap(&path),
-            };
-            match outcome {
-                Ok(()) => {
-                    let verb = match dialog {
-                        KeymapDialog::Import => "Imported",
-                        KeymapDialog::Export => "Exported",
-                    };
-                    self.status = Some(format!("{verb} {}", path.display()));
-                    self.keymap_dialog = None;
-                    return;
-                }
-                Err(err) => self.status = Some(err),
-            }
-        }
-        if cancel || !open {
-            self.keymap_dialog = None;
-        }
+        pick
     }
 }
 
-fn section(body: &mut egui::Ui, title: &str) {
-    body.add_space(6.0);
-    body.label(RichText::new(title).strong().color(ACCENT));
-    body.add_space(2.0);
+/// A key that can be changed. A command with no key shows quiet text in the same place.
+fn key_button(ui: &mut Ui, shown: &str, name: &str, bound: bool, recording: bool) -> bool {
+    let color = if bound || recording { theme::TEXT } else { theme::SECONDARY };
+    let galley = ui.painter().layout_no_wrap(shown.to_string(), theme::regular(theme::SMALL), color);
+    let (rect, response) = ui.allocate_exact_size(vec2((galley.size().x + 16.0).max(32.0), 22.0), Sense::click());
+    if recording {
+        ui.painter().rect_filled(rect, 4.0, theme::BLUE);
+    } else if bound || response.hovered() {
+        ui.painter().rect_filled(rect, 4.0, if response.hovered() { theme::CONTROL_HOVER } else { theme::CONTROL });
+    }
+    ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, if recording { Color32::WHITE } else { color });
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.5, theme::TEXT), egui::StrokeKind::Outside);
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    response.clicked()
 }
 
-fn general_tab(body: &mut egui::Ui, model: &mut Model) {
+/// A sentence under a control, in the control's column.
+fn hint(ui: &mut Ui, text: &str) {
+    ui.add(Label::new(theme::secondary(text)).wrap());
+}
+
+const MENU: f32 = 230.0;
+
+fn general_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     let mut general = model.settings().clone();
     let mut changed = false;
 
-    section(body, "RATING");
-    body.horizontal(|row| {
-        changed |= row.radio_value(&mut general.rating_mode, RatingMode::Stars, "Stars").changed();
-        changed |= row.radio_value(&mut general.rating_mode, RatingMode::KeepNotKeep, "Keep / Not keep").changed();
+    changed |= form_row(body, "Rate with", |ui| {
+        choice(ui, "Rate with", MENU, &mut general.rating_mode, &[(RatingMode::Stars, "Stars"), (RatingMode::KeepNotKeep, "Keep or not keep")])
     });
-    body.add_space(4.0);
-    body.horizontal(|row| {
-        row.label("A keep in stars mode is");
-        changed |= row.radio_value(&mut general.keep_stars, 4u8, "4 stars or more").changed();
-        changed |= row.radio_value(&mut general.keep_stars, 5u8, "5 stars").changed();
+    changed |= form_row(body, "Finish keeps", |ui| {
+        let changed = choice(ui, "Finish keeps", MENU, &mut general.keep_stars, &[(4u8, "4 and 5 stars"), (5u8, "Only 5 stars")]);
+        hint(ui, "For photos rated with stars.");
+        changed
     });
-
-    section(body, "NAVIGATION");
-    changed |= body.checkbox(&mut general.auto_advance, "Auto-advance after every rating change").changed();
-    body.horizontal(|row| {
-        row.label("At the end of a batch");
-        changed |= row
-            .radio_value(&mut general.arrow_behavior, firstcut_engine::model::ArrowBehavior::ContinueIntoNextBatch, "Continue into the next")
-            .changed();
-        changed |= row.radio_value(&mut general.arrow_behavior, firstcut_engine::model::ArrowBehavior::Stop, "Stop").changed();
+    theme::divider(body);
+    changed |= form_row(body, "After a rating", |ui| check(ui, &mut general.auto_advance, "Go to the next photo"));
+    changed |= form_row(body, "At the end of a batch", |ui| {
+        let options = [(ArrowBehavior::ContinueIntoNextBatch, "Go into the next batch"), (ArrowBehavior::Stop, "Stop")];
+        choice(ui, "At the end of a batch", MENU, &mut general.arrow_behavior, &options)
     });
-    body.horizontal(|row| {
-        row.label("Entering a batch");
-        changed |=
-            row.radio_value(&mut general.entering_behavior, firstcut_engine::model::EnteringBatchBehavior::FirstPhoto, "First photo").changed();
-        changed |=
-            row.radio_value(&mut general.entering_behavior, firstcut_engine::model::EnteringBatchBehavior::LastViewed, "Last viewed").changed();
+    changed |= form_row(body, "Open a batch at", |ui| {
+        let options = [(EnteringBatchBehavior::FirstPhoto, "Its first photo"), (EnteringBatchBehavior::LastViewed, "The last photo viewed")];
+        choice(ui, "Open a batch at", MENU, &mut general.entering_behavior, &options)
     });
-
-    section(body, "SAFETY");
-    changed |= body.checkbox(&mut general.reject_whole_batch, "Allow Reject Whole Batch (Shift+X flags unrated photos only)").changed();
-
-    section(body, "FINISH CULL");
-    changed |= body.checkbox(&mut general.confirm_before_finish, "Confirm before opening the Finish sheet").changed();
-    changed |= body.checkbox(&mut general.confirm_permanent_delete, "Ask for the typed word when a Finish run deletes permanently").changed();
-    body.add_space(4.0);
+    changed |= form_row(body, "Whole batches", |ui| {
+        let changed = check(ui, &mut general.reject_whole_batch, "Allow Reject Whole Batch");
+        hint(ui, "It rejects only the photos without a rating.");
+        changed
+    });
+    theme::divider(body);
 
     // Defaults for the sheet's own choices. Changing one here never changes an open sheet; the
     // sheet seeds from these when it opens, exactly like v1's `showFinishOptions`.
-    body.label(RichText::new("Not-kept photos").small().weak());
-    let mut unkept_kind = unkept_kind_of(&general.finish_unkept);
-    let mut folder = unkept_folder(&general.finish_unkept);
-    for (kind, _) in
-        [(UnkeptKind::MarkRejected, ""), (UnkeptKind::Subfolder, ""), (UnkeptKind::Trash, ""), (UnkeptKind::Delete, ""), (UnkeptKind::Nothing, "")]
-    {
-        changed |= body.radio_value(&mut unkept_kind, kind, kind.title()).changed();
-    }
-    if unkept_kind == UnkeptKind::Subfolder {
-        body.horizontal(|row| {
-            row.label("Subfolder");
-            changed |= row.add(egui::TextEdit::singleline(&mut folder).hint_text("_Not kept").desired_width(220.0)).changed();
-        });
-    }
-    if unkept_kind != unkept_kind_of(&general.finish_unkept) || folder != unkept_folder(&general.finish_unkept) {
-        general.finish_unkept = unkept_kind.apply(&folder);
-        changed = true;
-    }
-
-    body.add_space(4.0);
-    body.label(RichText::new("Kept photos").small().weak());
     let mut kept_kind = kept_kind_of(&general.finish_kept);
     let mut path = kept_path(&general.finish_kept);
-    for (kind, _) in [
-        (KeptKind::None, ""),
-        (KeptKind::Copy, ""),
-        (KeptKind::Move, ""),
-        (KeptKind::SplitTier, ""),
-        (KeptKind::SplitStars, ""),
-        (KeptKind::List, ""),
-    ] {
-        changed |= body.radio_value(&mut kept_kind, kind, kind.title()).changed();
-    }
-    if kept_kind != KeptKind::None {
-        body.horizontal(|row| {
-            row.label("Destination");
-            changed |= row.add(egui::TextEdit::singleline(&mut path).hint_text("Destination path").desired_width(220.0)).changed();
-        });
-    }
-    if kept_kind != kept_kind_of(&general.finish_kept) || path != kept_path(&general.finish_kept) {
+    let (kept_changed, pick) = kept_row(body, "Finish: kept photos", &mut kept_kind, &mut path, true);
+    if kept_changed {
         general.finish_kept = kept_kind.apply(&path);
         changed = true;
     }
+    let mut unkept_kind = unkept_kind_of(&general.finish_unkept);
+    let mut folder = unkept_folder(&general.finish_unkept);
+    if unkept_row(body, "Finish: the others", &mut unkept_kind, &mut folder) {
+        general.finish_unkept = unkept_kind.apply(&folder);
+        changed = true;
+    }
+    changed |= form_row(body, "Ask", |ui| {
+        let first = check(ui, &mut general.confirm_before_finish, "Before Finish starts");
+        let second = check(ui, &mut general.confirm_permanent_delete, "For the word DELETE before files are deleted for good");
+        first || second
+    });
 
     if changed {
         model.set_general_settings(general);
     }
+    pick
 }
 
-fn viewer_tab(body: &mut egui::Ui, model: &mut Model) {
+fn percent(value: f64) -> String {
+    format!("{:.0}%", value * 100.0)
+}
+
+fn viewer_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     let mut viewer = model.viewer_settings();
     let mut changed = false;
 
-    section(body, "CANVAS");
-    changed |= body.add(egui::Slider::new(&mut viewer.background_gray, 0.0..=0.6).text("Background gray")).changed();
-    changed |= body.checkbox(&mut viewer.zoom_lock, "Zoom lock (keep the loupe's pixels while stepping)").changed();
-    changed |= body.checkbox(&mut viewer.hud_visible, "Show the progress HUD on open").changed();
-
-    section(body, "OVERLAYS");
-    changed |= body.checkbox(&mut viewer.af_overlay, "Show the AF point by default").changed();
-    changed |= body.add(egui::Slider::new(&mut viewer.clipping_shadow_threshold, 0.0..=0.2).text("Clipped-shadow threshold")).changed();
-    changed |= body.add(egui::Slider::new(&mut viewer.clipping_highlight_threshold, 0.8..=1.0).text("Clipped-highlight threshold")).changed();
-    body.label(RichText::new("v1's defaults: 5/255 for shadows, 250/255 for highlights.").small().weak());
-
-    section(body, "INFO PANEL FIELDS");
-    for field in INFO_FIELDS {
-        let mut on = viewer.info_fields.contains(&field);
-        if body.checkbox(&mut on, field_label(field)).changed() {
-            if on && !viewer.info_fields.contains(&field) {
-                viewer.info_fields.push(field);
-            } else if !on {
-                viewer.info_fields.retain(|existing| *existing != field);
+    changed |= form_row(body, "Gray behind the photo", |ui| {
+        let shown = percent(viewer.background_gray);
+        slider(ui, "Gray behind the photo", &mut viewer.background_gray, 0.0..=0.6, &shown)
+    });
+    changed |= form_row(body, "Zoom", |ui| check(ui, &mut viewer.zoom_lock, "Keep the zoom on the next photo"));
+    changed |= form_row(body, "Status line", |ui| check(ui, &mut viewer.hud_visible, "Show the shoot counts"));
+    changed |= form_row(body, "RAW files", |ui| {
+        let changed = check(ui, &mut viewer.exact_raw, "Develop the RAW data");
+        hint(ui, "Off, you see the camera's own JPEG, which is faster.");
+        changed
+    });
+    theme::divider(body);
+    changed |= form_row(body, "Focus points", |ui| check(ui, &mut viewer.af_overlay, "Show on every photo"));
+    changed |= form_row(body, "Clipped shadows", |ui| {
+        let shown = format!("below {}", percent(viewer.clipping_shadow_threshold));
+        slider(ui, "Clipped shadows", &mut viewer.clipping_shadow_threshold, 0.0..=0.2, &shown)
+    });
+    changed |= form_row(body, "Clipped highlights", |ui| {
+        let shown = format!("above {}", percent(viewer.clipping_highlight_threshold));
+        slider(ui, "Clipped highlights", &mut viewer.clipping_highlight_threshold, 0.8..=1.0, &shown)
+    });
+    theme::divider(body);
+    changed |= form_row(body, "Info shows", |ui| {
+        let mut changed = false;
+        egui::Grid::new("info-fields").num_columns(2).spacing([24.0, 6.0]).min_col_width(180.0).show(ui, |grid| {
+            for (index, field) in INFO_FIELDS.into_iter().enumerate() {
+                let mut on = viewer.info_fields.contains(&field);
+                if check(grid, &mut on, field_label(field)) {
+                    if on {
+                        viewer.info_fields.push(field);
+                    } else {
+                        viewer.info_fields.retain(|existing| *existing != field);
+                    }
+                    // Keep the file in declaration order; a v1 Set comes back that way.
+                    viewer.info_fields.sort_by_key(|existing| INFO_FIELDS.iter().position(|candidate| candidate == existing).unwrap_or(usize::MAX));
+                    changed = true;
+                }
+                if index % 2 == 1 {
+                    grid.end_row();
+                }
             }
-            // Keep the file in declaration order; a v1 Set comes back that way.
-            viewer.info_fields.sort_by_key(|existing| INFO_FIELDS.iter().position(|candidate| candidate == existing).unwrap_or(usize::MAX));
-            changed = true;
-        }
-    }
-
-    section(body, "DEVELOP");
-    changed |= body.checkbox(&mut viewer.exact_raw, "Exact RAW: develop the sensor data instead of the embedded preview").changed();
+        });
+        changed
+    });
 
     if changed {
         model.set_viewer_settings(viewer);
     }
+    None
 }
 
-fn metadata_tab(body: &mut egui::Ui, model: &mut Model) {
+fn metadata_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     let mut metadata: MetadataJson = model.metadata_settings();
     let mut changed = false;
-
-    section(body, "XMP");
-    changed |= body.checkbox(&mut metadata.write_xmp, "Write ratings and labels into XMP sidecars").changed();
-    changed |= body.checkbox(&mut metadata.write_sidecars_for_jpegs, "Also write sidecars next to JPEG/HEIF files").changed();
-
-    body.horizontal(|row| {
-        row.label("A keep is written as");
-        let rating = matches!(metadata.keep_mapping, KeepMappingJson::Rating { .. });
-        if row.radio(!rating, "A colour label").clicked() {
-            metadata.keep_mapping = KeepMappingJson::ColorLabelVariant { label: firstcut_engine::settings::ColorLabelJson::Red };
-            changed = true;
-        }
-        if row.radio(rating, "1 star").clicked() {
-            metadata.keep_mapping = KeepMappingJson::Rating { stars: 1 };
-            changed = true;
-        }
-    });
 
     // v1 offered "Overwrite" and DNG writes. v2 does neither: an existing sidecar is always
     // merged (Lightroom's and other tools' fields stay), and originals are never opened for
     // writing. The saved values stay in settings.json for v1; no control here pretends to set
     // them.
-    body.label(RichText::new("An existing sidecar is merged: Firstcut changes only its own rating, label and pick fields.").small().weak());
-    section(body, "ORIGINALS");
-    body.label(RichText::new("Original files are never opened for writing, DNG included.").small().weak());
+    changed |= form_row(body, "Sidecar files", |ui| {
+        let first = check(ui, &mut metadata.write_xmp, "Write ratings and labels to .xmp files");
+        let second = check(ui, &mut metadata.write_sidecars_for_jpegs, "Also for JPEG and HEIF photos");
+        hint(ui, "Other programs' edits in an .xmp file stay. Firstcut never writes to the photo files.");
+        first || second
+    });
+    changed |= form_row(body, "Write a keep as", |ui| {
+        let mut stars = matches!(metadata.keep_mapping, KeepMappingJson::Rating { .. });
+        let changed = choice(ui, "Write a keep as", MENU, &mut stars, &[(true, "1 star"), (false, "Red label")]);
+        if changed {
+            metadata.keep_mapping = if stars {
+                KeepMappingJson::Rating { stars: 1 }
+            } else {
+                KeepMappingJson::ColorLabelVariant { label: firstcut_engine::settings::ColorLabelJson::Red }
+            };
+        }
+        hint(ui, "For photos rated keep or not keep.");
+        changed
+    });
 
     if changed {
         model.set_metadata_settings(metadata);
     }
+    None
 }
 
-fn performance_tab(body: &mut egui::Ui, model: &mut Model) {
+fn performance_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     let mut performance: PerformanceJson = model.performance_settings();
     let mut changed = false;
 
-    section(body, "MEMORY");
-    changed |=
-        body.add(egui::Slider::new(&mut performance.memory_budget_fraction, 0.1..=0.9).text("Decode budget (share of physical RAM)")).changed();
-
-    section(body, "DECODE");
-    // Look-ahead and thumbnail size are measured constants in the pipeline, not settings: the
-    // prefetch follows capture order across batch edges in the direction of travel.
-    body.label(
-        RichText::new("Look-ahead is automatic: previews follow capture order across batches, further in the direction you move.").small().weak(),
-    );
-    changed |= body.add(egui::Slider::new(&mut performance.decode_threads, 0..=16).text("Decode threads (0 = auto, up to 8)")).changed();
-    changed |= body.checkbox(&mut performance.debug_hud, "Debug HUD (frame timings and memory)").changed();
-    body.label(RichText::new("The decode bank takes a new budget the next time a shoot opens.").small().weak());
+    changed |= form_row(body, "Memory for photos", |ui| {
+        let shown = format!("{} of this computer's memory", percent(performance.memory_budget_fraction));
+        slider(ui, "Memory for photos", &mut performance.memory_budget_fraction, 0.1..=0.9, &shown)
+    });
+    changed |= form_row(body, "Photos read at once", |ui| {
+        let shown = if performance.decode_threads == 0 { "Automatic".to_string() } else { performance.decode_threads.to_string() };
+        let changed = slider(ui, "Photos read at once", &mut performance.decode_threads, 0..=16, &shown);
+        hint(ui, "Both take effect the next time Firstcut starts.");
+        changed
+    });
+    changed |= form_row(body, "Diagnostics", |ui| check(ui, &mut performance.debug_hud, "Show frame times and memory over the photo"));
 
     if changed {
         model.set_performance_settings(performance);
     }
+    None
 }
 
-/// What a binding row says: the command's description, but arguments spelled out where the
-/// registry's generic text (`Set the current photo's stars (0..=5)`) would be vague.
-fn binding_label(command: &str, argument: Option<i64>) -> String {
-    match (command, argument) {
-        ("rate.stars", Some(0)) => "Clear the rating".to_string(),
-        ("rate.stars", Some(stars)) => format!("Rate {stars} stars"),
-        ("rate.starsAndAdvance", Some(stars)) => format!("Rate {stars} stars and advance"),
-        ("label.set", Some(6)) => "Colour label: red".to_string(),
-        ("label.set", Some(7)) => "Colour label: yellow".to_string(),
-        ("label.set", Some(8)) => "Colour label: green".to_string(),
-        ("label.set", Some(9)) => "Colour label: blue".to_string(),
-        _ => match (command_description(command), argument) {
-            (Some(description), Some(argument)) => format!("{description}  ({argument})"),
-            (Some(description), None) => description.to_string(),
-            (None, _) => format!("{command} (not in this build)"),
-        },
-    }
-}
-
-/// Human labels for Settings → Viewer; the enum's Debug name is not what v1 showed.
+/// The name of a field, in Settings and in the inspector.
 pub(crate) fn field_label(field: InfoFieldJson) -> &'static str {
     match field {
         InfoFieldJson::FileName => "File name",
@@ -552,13 +490,13 @@ pub(crate) fn field_label(field: InfoFieldJson) -> &'static str {
         InfoFieldJson::Iso => "ISO",
         InfoFieldJson::ExposureCompensation => "Exposure compensation",
         InfoFieldJson::Metering => "Metering",
-        InfoFieldJson::AfMode => "AF mode",
+        InfoFieldJson::AfMode => "AF area",
         InfoFieldJson::DriveMode => "Drive mode",
         InfoFieldJson::ShutterMode => "Shutter mode",
         InfoFieldJson::ShutterCount => "Shutter count",
         InfoFieldJson::Dimensions => "Dimensions",
         InfoFieldJson::FileSize => "File size",
-        InfoFieldJson::FolderPath => "Folder path",
+        InfoFieldJson::FolderPath => "Folder",
         InfoFieldJson::Rating => "Rating",
         InfoFieldJson::Batch => "Batch",
         InfoFieldJson::Histogram => "Histogram",
