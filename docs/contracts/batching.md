@@ -143,9 +143,13 @@ ground truth for plays exists, so no accuracy is claimed for that mode.
 - Same input → same output, always — including when the photos arrive in a different order
   (`batch/mod.rs:965` and `:987`). The only unordered input is the `sigs` map, which is never
   iterated, only looked up.
-- Two different `camera_serial`s are never in the same batch, and neither is a changed EXIF
+- In Bursts mode, two different `camera_serial`s are never in the same batch, and neither is a changed EXIF
   orientation, nor a pair whose capture time runs backwards (REV-63: the ordering said one way round
   and the timestamps say the other, which is a data problem, not a burst).
+  A play can join such bursts: a second body or a turned camera can show the same play.
+- A play is never longer than 60 seconds (`PlayParams::max_play_ms`), measured from its first photo to
+  its last. One burst that is longer stays whole. The longest play in the four games of
+  `tests/fixtures/meta` is 49 seconds.
 - A **fallback or missing** capture time never produces a hard decision: it goes to the ambiguous
   zone so the other signals decide and the batch stays `provisional`
   (`batch/signals.rs:150-152`). A pair with no evidence at all scores 0.0 and stays together, rather

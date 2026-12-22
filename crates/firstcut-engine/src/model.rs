@@ -1114,7 +1114,7 @@ impl Model {
     /// Answers the first-open prompt for the open folder. The defaults in Settings do not change.
     pub fn set_up_folder(&mut self, batching: BatchingMode, rating: RatingMode) -> Result<(), String> {
         let session = self.session.clone().filter(|_| self.can_act()).ok_or("no folder is open")?;
-        let recut = session.batching_mode() != batching;
+        let recut = self.setup_pending || session.batching_mode() != batching;
         session.complete_setup(batching, rating).map_err(|err| err.to_string())?;
         self.setup_pending = false;
         self.settings.rating_mode = rating;
@@ -1201,6 +1201,10 @@ impl Model {
     /// Installs a snapshot the session already produced. The cursor follows its photo by id, so a
     /// rescan or a Finish run moves the view with the files rather than jumping to the top.
     fn adopt_snapshot(&mut self, snapshot: SessionSnapshot) {
+        // A re-batch that waits can be older than the snapshot, and would then take a new photo out
+        // of the batches again. The session has the newest of both.
+        let waiting = self.pending_batches.lock().is_ok_and(|mut queue| !std::mem::take(&mut *queue).is_empty());
+        let snapshot = self.session.as_ref().filter(|_| waiting).map_or(snapshot, |session| session.snapshot());
         let current = self.current_photo_id();
         self.photo_index = snapshot.photos.iter().enumerate().map(|(position, meta)| (meta.id, position)).collect();
         self.photos = snapshot
@@ -1742,10 +1746,11 @@ impl Model {
         // swap looked the old indexes up in the new batches, so a merge in front of the user
         // moved the cursor, and the next rating landed on a photo they were not looking at.
         let staying = self.current_photo_id();
-        // The latest re-batch is authoritative; visited is per-batch and a batch the user was in
-        // is frozen (only unvisited ones can differ).
-        let visited: HashSet<BatchId> = self.batches.iter().filter(|old| old.visited).map(|old| old.id).collect();
-        self.batches = latest.iter().map(|batch| BatchVm::of(batch, visited.contains(&batch.id))).collect();
+        // The latest re-batch is authoritative. A batch the user was in is frozen, but it can have
+        // been joined to the one before it just before the user went in, so it is found by its first
+        // photo and not by its id.
+        let visited: HashSet<PhotoId> = self.batches.iter().filter(|old| old.visited).filter_map(|old| old.photo_ids.first().copied()).collect();
+        self.batches = latest.iter().map(|batch| BatchVm::of(batch, batch.photo_ids.iter().any(|id| visited.contains(id)))).collect();
         // The current photo may have moved batch; follow it by id, or reset to the first photo.
         match staying {
             Some(photo) => {
@@ -2744,5 +2749,51 @@ mod tests {
         assert!(model.open_folder_in(&empty.path().join("gone"), sessions.path()).is_err());
         assert_eq!((model.phase(), model.photos().len(), model.folder()), (Phase::Culling, 3, Some(good.path())));
         assert!(model.last_error().is_some());
+    }
+
+    #[test]
+    fn a_folder_closed_at_the_question_is_cut_again_by_the_answer() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = play_shoot(4);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.close_folder().unwrap();
+        model.set_batching_mode(BatchingMode::Bursts);
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        assert!(model.setup_pending());
+        model.set_up_folder(BatchingMode::Bursts, RatingMode::Stars).unwrap();
+        assert_eq!(model.batches().len(), 4, "the play made by the old default is gone");
+    }
+
+    #[test]
+    fn a_batch_joined_as_the_user_enters_it_is_an_opened_batch() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(6);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        let ids: Vec<PhotoId> = model.photos().iter().map(|photo| photo.meta.id).collect();
+        let batch = |index: u32, photos: &[PhotoId]| Batch { id: batch_id(photos[0]), index, photo_ids: photos.to_vec(), provisional: true };
+        model.pending_batches.lock().unwrap().push(vec![batch(0, &ids[0..2]), batch(1, &ids[2..4]), batch(2, &ids[4..6])]);
+        model.drain_session_messages();
+        model.go_to_batch(2);
+        model.pending_batches.lock().unwrap().push(vec![batch(0, &ids[0..2]), batch(1, &ids[2..6])]);
+        model.drain_session_messages();
+        assert_eq!(model.current_batch_index(), 1);
+        assert!(model.batches()[1].visited);
+    }
+
+    #[test]
+    fn a_re_batch_that_waited_does_not_take_a_new_photo_out_of_the_batches() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = shoot_of(3);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        let old = model.session_root().unwrap().snapshot().batches;
+        model.pending_batches.lock().unwrap().push(old);
+        std::fs::write(folder.path().join("IMG_0009.CR3"), synthetic(9)).unwrap();
+        model.rescan_folder().unwrap();
+        model.drain_session_messages();
+        let listed: usize = model.batches().iter().map(BatchVm::count).sum();
+        assert_eq!((model.photos().len(), listed), (4, 4));
     }
 }

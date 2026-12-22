@@ -262,7 +262,7 @@ pub fn plan_finish(
             match &options.kept {
                 KeptAction::None => {}
                 KeptAction::CopyTo(root) | KeptAction::MoveTo(root) => {
-                    let root = match resolve_destination(folder, root) {
+                    let root = match resolve_folder_destination(folder, root) {
                         Ok(root) => root,
                         Err(escape) => {
                             warn_once(&mut plan.warnings, format!("kept folder left alone: {}", escape));
@@ -322,7 +322,7 @@ pub fn plan_finish(
             match &options.unkept {
                 UnkeptAction::Nothing => {}
                 UnkeptAction::MoveToSubfolder(root) => {
-                    let root = match resolve_destination(folder, root) {
+                    let root = match resolve_folder_destination(folder, root) {
                         Ok(root) => root,
                         Err(escape) => {
                             warn_once(&mut plan.warnings, format!("not-kept folder left alone: {}", escape));
@@ -648,6 +648,27 @@ pub fn resolve_destination(folder: &Path, root: &str) -> std::result::Result<Pat
         return Err(PathEscape { rel: root.to_string(), reason: "it names no folder".to_string() });
     }
     Ok(resolve(folder, root))
+}
+
+/// [`resolve_destination`] for a folder the photos go straight into. That cannot be the shoot folder:
+/// each photo would only get a new name beside itself.
+pub fn resolve_folder_destination(folder: &Path, root: &str) -> std::result::Result<PathBuf, PathEscape> {
+    let destination = resolve_destination(folder, root)?;
+    let same =
+        destination == folder || std::fs::canonicalize(&destination).is_ok_and(|real| std::fs::canonicalize(folder).is_ok_and(|shoot| shoot == real));
+    if same {
+        return Err(PathEscape { rel: root.to_string(), reason: "it is the shoot folder itself".to_string() });
+    }
+    Ok(destination)
+}
+
+/// `path` with the symlinks of its existing part resolved. The rest may not exist yet.
+pub fn resolved_path(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|existing| {
+        let real = std::fs::canonicalize(existing).ok()?;
+        let rest = path.strip_prefix(existing).ok()?;
+        Some(if rest.as_os_str().is_empty() { real } else { real.join(rest) })
+    })
 }
 
 /// Relative destinations are taken from the shoot folder, absolute ones as they are.

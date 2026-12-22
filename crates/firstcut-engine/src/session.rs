@@ -445,14 +445,21 @@ impl Session {
     /// Records the answer to the first-open prompt. The batch on screen counts as seen from the
     /// moment the folder opens, so a different cut has to forget that first: until the prompt is
     /// answered nothing was culled.
+    ///
+    /// The cut is made again even when the mode is the same: a folder that was closed at the
+    /// prompt can hold a batch that an earlier default made.
     pub fn complete_setup(&self, batching: BatchingMode, rating: RatingMode) -> Result<()> {
-        {
-            let state = self.state();
-            if !state.db.setup_done()? && state.batching_mode != batching {
-                records::clear_visited(&state.db)?;
+        if self.state().db.setup_done()? {
+            self.set_batching_mode(batching)?;
+        } else {
+            let mut state = self.state();
+            records::clear_visited(&state.db)?;
+            state.db.set_batching_mode(batching)?;
+            state.batching_mode = batching;
+            if let Some(batches) = state.rebatch() {
+                state.batches = batches;
             }
         }
-        self.set_batching_mode(batching)?;
         if self.rating_mode() != rating {
             self.set_rating_mode(rating)?;
         }
@@ -1654,7 +1661,11 @@ impl Session {
     fn finish_folders<'a>(&self, destinations: impl Iterator<Item = &'a str>) -> std::collections::BTreeSet<PathBuf> {
         let mut folders = std::collections::BTreeSet::new();
         for dst in destinations {
-            let Ok(relative) = Path::new(dst).strip_prefix(&self.folder) else {
+            let dst = Path::new(dst);
+            // A folder the user picked can spell the way to the shoot differently: through a
+            // symlink, or without the `\\?\` that Windows puts in front of a resolved path.
+            let resolved = if dst.starts_with(&self.folder) { None } else { firstcut_fileops::resolved_path(dst) };
+            let Ok(relative) = resolved.as_deref().unwrap_or(dst).strip_prefix(&self.folder) else {
                 continue;
             };
             let mut parts = relative.components();
@@ -2968,5 +2979,50 @@ mod tests {
         session.rescan().unwrap();
         let snapshot = session.snapshot();
         assert_eq!(snapshot.ratings.get(&meta.id.0).map(|rating| rating.stars), Some(5), "the same capture is itself, whatever inode it landed on");
+    }
+
+    /// The folder panel can give a path through a symlink, and on Windows one without the `\\?\`
+    /// of a resolved path. The moved photos must leave the cull all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_finish_folder_picked_through_a_symlink_leaves_the_cull() {
+        let folder = six_jpegs();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("Shoot");
+        std::os::unix::fs::symlink(folder.path(), &link).unwrap();
+        finish_into(&folder, &link.join("Rejects"), &link);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_finish_folder_picked_on_windows_leaves_the_cull() {
+        let folder = six_jpegs();
+        finish_into(&folder, &folder.path().join("Rejects"), folder.path());
+    }
+
+    fn finish_into(folder: &tempfile::TempDir, chosen: &Path, opened: &Path) {
+        let sessions = tempfile::tempdir().unwrap();
+        let session = Session::open_in(opened, sessions.path(), Arc::new(NoListener)).unwrap();
+        let first = firstcut_batching::batch::photo_id("IMG_0001.JPG");
+        session.set_rating(first, Rating::stars(5)).unwrap();
+        let run = session.execute_finish(&session.plan_finish(&subfolder_options(&chosen.display().to_string())).unwrap()).unwrap();
+        assert!(run.summary.is_clean(), "{:?}", run.summary.failed);
+        let left: Vec<String> = session.snapshot().photos.iter().map(|photo| photo.rel_path.clone()).collect();
+        assert_eq!(left, ["IMG_0001.JPG"]);
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert_eq!(session.snapshot().photos.len(), 6);
+        assert!(!folder.path().join("Rejects").exists(), "undo takes the folder it made away");
+    }
+
+    #[test]
+    fn the_shoot_folder_itself_is_no_finish_folder() {
+        let folder = six_jpegs();
+        let sessions = tempfile::tempdir().unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        for chosen in [session.folder().display().to_string(), folder.path().display().to_string(), ".".to_string()] {
+            let plan = session.plan_finish(&subfolder_options(&chosen)).unwrap();
+            assert!(plan.ops.is_empty(), "{chosen}: {:?}", plan.ops);
+            assert!(plan.warnings.iter().any(|warning| warning.contains("shoot folder")), "{:?}", plan.warnings);
+        }
     }
 }

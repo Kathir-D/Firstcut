@@ -17,6 +17,9 @@ use super::{Batch, BatchId, BatchOutcome, BatchParams, FOCAL_FULL_STOPS, Photo, 
 pub struct PlayParams {
     /// Bursts further apart than this are never one play.
     pub max_gap_ms: i64,
+    /// A play is never longer than this. Each join looks only at the two photos beside it, so an
+    /// even stream of photos (warm-ups, portraits) would else chain into one batch without end.
+    pub max_play_ms: i64,
     /// A gap of `max_gap_ms / gap_scale` already counts in full against joining.
     pub gap_scale: f32,
     pub weight_gap: f32,
@@ -32,6 +35,7 @@ impl Default for PlayParams {
     fn default() -> Self {
         Self {
             max_gap_ms: 60_000,
+            max_play_ms: 60_000,
             gap_scale: 3.0,
             weight_gap: 0.5,
             weight_focal: 0.2,
@@ -79,7 +83,10 @@ pub fn merge_into_plays<P: Photo>(
         let burst_frozen = is_frozen(burst);
         let joins = !burst_frozen
             && !previous_frozen
-            && plays.last().and_then(|open| boundary(open, burst, &by_id)).is_some_and(|(left, right)| same_play(left, right, sigs, play));
+            && plays.last().is_some_and(|open| {
+                boundary(open, burst, &by_id).is_some_and(|(left, right)| same_play(left, right, sigs, play))
+                    && span_ms(open, burst, &by_id).is_some_and(|span| span <= play.max_play_ms)
+            });
         previous_frozen = burst_frozen;
         match plays.last_mut() {
             Some(open) if joins => {
@@ -101,6 +108,13 @@ pub fn merge_into_plays<P: Photo>(
 /// The two photos on either side of a possible join.
 fn boundary<'a, P>(left: &Batch, right: &Batch, by_id: &HashMap<PhotoId, &'a P>) -> Option<(&'a P, &'a P)> {
     Some((*by_id.get(left.photo_ids.last()?)?, *by_id.get(right.photo_ids.first()?)?))
+}
+
+/// The time from the first photo of `left` to the last one of `right`.
+fn span_ms<P: Photo>(left: &Batch, right: &Batch, by_id: &HashMap<PhotoId, &P>) -> Option<i64> {
+    let start = effective_time_ms(*by_id.get(left.photo_ids.first()?)?)?;
+    let end = effective_time_ms(*by_id.get(right.photo_ids.last()?)?)?;
+    Some(end.saturating_sub(start))
 }
 
 fn same_play<P: Photo>(left: &P, right: &P, sigs: &HashMap<PhotoId, VisualSig>, play: PlayParams) -> bool {
@@ -231,5 +245,15 @@ mod tests {
         assert_eq!(merge(&photos, &bursts, &[]).len(), 1, "real capture times this close are one play");
         let dated: Vec<MockPhoto> = photos.into_iter().map(|photo| MockPhoto { mtime_ms: photo.capture_ms, capture_ms: None, ..photo }).collect();
         assert_eq!(merge(&dated, &bursts, &[]).len(), 2);
+    }
+
+    /// Portraits, one each 11 seconds for an hour: each pair is close enough to join, the hour is
+    /// not one play.
+    #[test]
+    fn a_steady_stream_of_photos_is_not_one_play() {
+        let photos: Vec<MockPhoto> = (0..327).map(|n| MockPhoto::frame(n + 1, n as i64 * 11_000)).collect();
+        let out = batch_mode(&photos, &HashMap::new(), &[], BatchParams::default(), PlayParams::default(), BatchingMode::Plays);
+        assert_eq!(out.batches.iter().map(|batch| batch.photo_ids.len()).max(), Some(6), "six photos in 55 seconds");
+        assert_eq!(out.batches.iter().map(|batch| batch.photo_ids.len()).sum::<usize>(), 327);
     }
 }

@@ -37,7 +37,25 @@ pub const MIGRATIONS: &[Migration] =
 /// Every step runs in its own transaction that also records the new `user_version`, so an
 /// interrupted migration leaves the database on the previous version rather than half-migrated.
 pub fn migrate(conn: &Connection) -> Result<i64> {
-    migrate_with(conn, MIGRATIONS, SCHEMA_VERSION)
+    let version = migrate_with(conn, MIGRATIONS, SCHEMA_VERSION)?;
+    add_setup_done(conn)?;
+    Ok(version)
+}
+
+/// The last builds of the Swift app also wrote a version 4, with `batching_mode` but without
+/// `setup_done`. Such a folder was culled already, so it keeps its mode and is not asked.
+fn add_setup_done(conn: &Connection) -> Result<()> {
+    let found: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('session') WHERE name = 'setup_done'", [], |row| row.get(0))?;
+    if found == 0 {
+        apply(
+            conn,
+            &Migration {
+                version: user_version(conn)?,
+                sql: "ALTER TABLE session ADD COLUMN setup_done INTEGER NOT NULL DEFAULT 0; UPDATE session SET setup_done = 1;",
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// [`migrate`] over an explicit list, which is what makes the two guards in it *testable*:
@@ -404,5 +422,29 @@ mod tests {
             .query_row("SELECT rating_mode, batching_mode, setup_done FROM session", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .unwrap();
         assert_eq!(row, ("keep".to_string(), "bursts".to_string(), 1));
+    }
+
+    #[test]
+    fn a_version_4_database_of_the_swift_app_opens_with_its_ratings() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Game");
+        std::fs::create_dir(&folder).unwrap();
+        let path = dir.path().join("swift.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..3], 3).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE session ADD COLUMN batching_mode TEXT NOT NULL DEFAULT 'plays'; PRAGMA user_version = 4;
+             INSERT INTO session (id, schema_version, folder_path, folder_name, fingerprint, rating_mode, created_at_ms, updated_at_ms)
+                VALUES (1, 4, '/x', 'x', 'f', 'stars', 1, 1);
+             INSERT INTO photos (id, rel_path, group_key, file_size, first_seen_at_ms, last_seen_at_ms, present) VALUES (1,'a','a',1,1,1,1);
+             INSERT INTO ratings (photo_id, stars, flag, keep, updated_at_ms) VALUES (1,4,0,0,1);",
+        )
+        .unwrap();
+        drop(conn);
+        let db = Db::open_existing_at(&path).unwrap();
+        assert!(db.setup_done().unwrap(), "a folder that was culled is not asked");
+        assert_eq!(db.batching_mode().unwrap(), firstcut_types::BatchingMode::Plays);
+        let stars: i64 = db.conn().query_row("SELECT stars FROM ratings WHERE photo_id = 1", [], |row| row.get(0)).unwrap();
+        assert_eq!(stars, 4);
     }
 }

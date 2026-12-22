@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Label, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
 use firstcut_engine::finish::{
     FileOpKind, FinishOptions, FinishPlan, FinishReport, FinishStage, FinishSummary, KeptAction, TYPED_CONFIRMATION, UnkeptAction, kept_needs_path,
-    resolve_destination, unkept_needs_path,
+    resolve_destination, resolve_folder_destination, unkept_needs_path,
 };
 use firstcut_engine::model::{GeneralSettings, Model};
 use firstcut_engine::registry::dispatch;
@@ -299,7 +299,7 @@ pub(crate) fn unkept_row(ui: &mut Ui, label: &str, kind: &mut UnkeptKind, folder
                 if folder.trim().is_empty() {
                     cell.label(theme::note("Give the folder a name.", theme::RED));
                 } else {
-                    resolved_line(cell, shoot, folder);
+                    resolved_line(cell, shoot, folder, true);
                 }
             }
             UnkeptKind::Delete => {
@@ -311,12 +311,15 @@ pub(crate) fn unkept_row(ui: &mut Ui, label: &str, kind: &mut UnkeptKind, folder
     })
 }
 
-/// The whole path a folder field stands for, before anything is written to it.
-fn resolved_line(cell: &mut Ui, shoot: Option<&Path>, typed: &str) {
-    let line = match shoot.map(|shoot| resolve_destination(shoot, typed)) {
+/// The whole path a folder field stands for, before anything is written to it. `photos_go_here`
+/// when the photos go straight into it, so it cannot be the shoot folder.
+fn resolved_line(cell: &mut Ui, shoot: Option<&Path>, typed: &str, photos_go_here: bool) {
+    let resolve = if photos_go_here { resolve_folder_destination } else { resolve_destination };
+    let line = match shoot.map(|shoot| resolve(shoot, typed)) {
         None => theme::secondary("A name without a path goes into the shoot folder."),
         Some(Ok(path)) => theme::secondary(path.display().to_string()),
-        Some(Err(_)) => theme::note("A path cannot contain “..”.", theme::RED),
+        Some(Err(_)) if typed.contains("..") => theme::note("A path cannot contain “..”.", theme::RED),
+        Some(Err(_)) => theme::note("This is the shoot folder. Choose another folder.", theme::RED),
     };
     cell.add(Label::new(line).wrap());
 }
@@ -344,7 +347,7 @@ pub(crate) fn kept_row(ui: &mut Ui, label: &str, kind: &mut KeptKind, path: &mut
                 let text = if list { "Give the list a file name." } else { "Give the destination folder." };
                 cell.label(theme::note(text, theme::RED));
             } else {
-                resolved_line(cell, shoot, path);
+                resolved_line(cell, shoot, path, matches!(kind, KeptKind::Copy | KeptKind::Move));
             }
         }
         (changed, pick)

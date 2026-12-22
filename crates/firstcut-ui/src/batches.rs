@@ -229,7 +229,9 @@ impl CullScreen {
 
 /// The commands that act on, or show more of, the photo under the cursor.
 fn is_about_one_photo(command: &str) -> bool {
-    ["rate.", "flag.", "keep.", "label.", "zoom.toggle", "overlay.", "panel.info", "batch.reject"].iter().any(|start| command.starts_with(start))
+    ["rate.", "flag.", "keep.", "label.", "zoom.toggle", "overlay.", "panel.info", "batch.reject", "edit."]
+        .iter()
+        .any(|start| command.starts_with(start))
 }
 
 /// One batch as the overview shows it.
