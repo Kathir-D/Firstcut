@@ -42,6 +42,9 @@ sweep (§4.5) is enforced across the workspace.
 - Moves and copies never replace or delete another file, and free space is checked per
   volume. Undo Finish removes a folder that the run made and that undo emptied, and leaves the
   folders that were there before.
+- Finish moves the files off the window thread, with progress and a Stop button. The whole run is
+  logged before the first file moves, so a run that was stopped or killed can still be undone, and
+  the summary screen offers Undo Last Finish after a relaunch.
 - The Info panel shows the fields chosen in Settings, histogram first. A Debug HUD shows
   frame times, the decode queue, the cache and memory. Cells show ratings as Finish reads
   them and mark rejects. Z and a trackpad pinch zoom to 1:1.

@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use firstcut_batching::batch::visual::VisualSig;
@@ -1226,6 +1227,63 @@ fn fs_write_marker(path: &Path, made_by_run: bool) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+/// How far a Finish run (or its undo) is, shared between the thread that moves the files and the
+/// window that shows it.
+#[derive(Debug, Default)]
+pub struct FinishProgress {
+    done: AtomicUsize,
+    total: AtomicUsize,
+    cancelled: AtomicBool,
+}
+
+impl FinishProgress {
+    fn start(&self, total: usize) {
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    fn advance(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(files handled, files in the run)`.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed))
+    }
+
+    /// Asks the run to stop. It stops after the file it is on, never in the middle of one.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+/// A logged operation as undo needs it. `None` for a kind this version does not know.
+///
+/// A row that still says "planned" is from a run that was stopped. A move whose file is gone from
+/// the old path and present at the new one did happen, so it counts as done. Anything else is left
+/// alone: a half-written copy cannot be told from a file somebody else put there.
+fn executed_op(row: &records::FileOpRow) -> Option<firstcut_fileops::ExecutedOp> {
+    let kind = firstcut_fileops::FileOpKind::parse(&row.kind)?;
+    let landed = || {
+        row.status == records::FILE_OP_PLANNED
+            && kind == firstcut_fileops::FileOpKind::Move
+            && !Path::new(&row.src).exists()
+            && row.dst.as_deref().is_some_and(|dst| Path::new(dst).exists())
+    };
+    let status = if row.status == "done" || landed() { "done" } else { "failed" };
+    Some(firstcut_fileops::ExecutedOp {
+        kind,
+        src: row.src.clone(),
+        dst: row.dst.clone(),
+        size_bytes: row.size_bytes,
+        status,
+        error: row.error.clone(),
+    })
+}
+
 /// What a Finish run did, for the report the app shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinishRun {
@@ -1234,6 +1292,8 @@ pub struct FinishRun {
     pub summary: firstcut_fileops::ExecutionSummary,
     /// Every operation, in order, including the ones that failed and why.
     pub executed: Vec<firstcut_fileops::ExecutedOp>,
+    /// Operations a cancelled run did not start. Zero for a run that went to the end.
+    pub skipped: usize,
 }
 
 /// What an Undo Finish did.
@@ -1270,39 +1330,82 @@ impl Session {
     /// The plan is not re-decided here. It is walked one operation at a time and the only judgement
     /// made is the safety one: a destination that has become occupied fails that operation instead
     /// of overwriting the file that is there.
+    ///
+    /// The whole plan is logged *before* the first file moves, and each row is updated as its file
+    /// is handled. An app that is stopped halfway (a crash, a full disk, a force quit) therefore
+    /// leaves a log of what it did, and Undo Finish still puts those files back.
     pub fn execute_finish(&self, plan: &firstcut_fileops::FinishPlan) -> Result<FinishRun> {
+        self.execute_finish_with(plan, &FinishProgress::default())
+    }
+
+    /// [`Session::execute_finish`], reporting to `progress` after each file and stopping before the
+    /// next one when it is cancelled. The files a cancelled run did not reach stay where they are.
+    pub fn execute_finish_with(&self, plan: &firstcut_fileops::FinishPlan, progress: &FinishProgress) -> Result<FinishRun> {
+        progress.start(plan.ops.len());
         self.writer.flush();
         let kept_names =
             if plan.ops.iter().any(|op| op.kind == firstcut_fileops::FileOpKind::WriteList) { self.kept_file_names()? } else { Vec::new() };
-        let new_folders: std::collections::BTreeSet<PathBuf> =
-            self.finish_folders(plan.ops.iter().filter_map(|op| op.to.as_deref())).into_iter().filter(|folder| !folder.exists()).collect();
-        let executed = firstcut_fileops::execute_ops_with_list(&plan.ops, &kept_names);
-        let finish_id = {
+
+        let (finish_id, row_ids) = {
             let state = self.state();
             let finish_id = records::last_finish_id(&state.db)?.unwrap_or(0) + 1;
             let now = firstcut_catalog::now_ms();
-            for (seq, op) in executed.iter().enumerate() {
-                records::log_file_op(
-                    &state.db,
-                    &records::FileOpRow {
-                        id: 0,
-                        finish_id,
-                        seq: seq as i64,
-                        kind: op.kind.as_str().to_string(),
-                        src: op.src.clone(),
-                        dst: op.dst.clone(),
-                        size_bytes: op.size_bytes,
-                        status: op.status.to_string(),
-                        error: op.error.clone(),
-                        at_ms: now,
-                    },
-                )?;
-            }
-            finish_id
+            let rows: Vec<records::FileOpRow> = plan
+                .ops
+                .iter()
+                .enumerate()
+                .map(|(seq, op)| records::FileOpRow {
+                    id: 0,
+                    finish_id,
+                    seq: seq as i64,
+                    kind: op.kind.as_str().to_string(),
+                    src: op.from.clone(),
+                    dst: op.to.clone(),
+                    size_bytes: 0,
+                    status: records::FILE_OP_PLANNED.to_string(),
+                    error: None,
+                    at_ms: now,
+                })
+                .collect();
+            (finish_id, records::log_file_ops(&state.db, &rows)?)
         };
-        self.mark_finish_folders(&executed, &new_folders);
+
+        // The folders are marked before a file goes into them, for the same reason: a run that was
+        // stopped must not bring the photos it moved back into the cull at the next open.
+        let marked = self.mark_finish_folders(plan.ops.iter().filter_map(|op| op.to.as_deref()));
+
+        let mut executed = Vec::with_capacity(plan.ops.len());
+        let mut log_error = None;
+        for (op, row_id) in plan.ops.iter().zip(row_ids) {
+            if progress.is_cancelled() {
+                break;
+            }
+            for done in firstcut_fileops::execute_ops_with_list(std::slice::from_ref(op), &kept_names) {
+                // A log that cannot be written stops the run: the files that follow could not be
+                // put back. The row of this file still says "planned", which undo can read.
+                if let Err(err) =
+                    records::finish_file_op(&self.state().db, row_id, done.status, done.dst.as_deref(), done.size_bytes, done.error.as_deref())
+                {
+                    log_error = Some(err);
+                }
+                executed.push(done);
+            }
+            progress.advance();
+            if log_error.is_some() {
+                break;
+            }
+        }
+        let skipped = plan.ops.len().saturating_sub(executed.len());
+        if skipped > 0 && log_error.is_none() {
+            records::skip_planned_file_ops(&self.state().db, finish_id)?;
+        }
+
+        self.unmark_unused_finish_folders(&marked, &executed);
         self.after_files_moved();
-        Ok(FinishRun { finish_id, summary: firstcut_fileops::summarize(&executed), executed })
+        if let Some(err) = log_error {
+            return Err(err.into());
+        }
+        Ok(FinishRun { finish_id, summary: firstcut_fileops::summarize(&executed), executed, skipped })
     }
 
     /// The file names of the kept photos, in shoot order, for a kept list: the same rule
@@ -1323,7 +1426,16 @@ impl Session {
     /// Reads the log from the database rather than from anything held in memory, so "Undo Finish"
     /// still works after the app has been quit and reopened, which is when somebody who has just
     /// moved a shoot actually reaches for it.
+    ///
+    /// Each row is updated as its file goes back, so an undo that is stopped halfway carries on
+    /// from there the next time.
     pub fn undo_finish(&self) -> Result<FinishUndo> {
+        self.undo_finish_with(&FinishProgress::default())
+    }
+
+    /// [`Session::undo_finish`], reporting to `progress` after each file and stopping before the
+    /// next one when it is cancelled. The rest of the run stays in the log for the next undo.
+    pub fn undo_finish_with(&self, progress: &FinishProgress) -> Result<FinishUndo> {
         self.writer.flush();
         let (finish_id, rows) = {
             let state = self.state();
@@ -1335,65 +1447,93 @@ impl Session {
 
         // Only operations that happened can be reversed, and the log's `dst` is where the file is
         // now, which is exactly what has to be put back.
-        let executed: Vec<firstcut_fileops::ExecutedOp> = rows
-            .iter()
-            .filter_map(|row| {
-                Some(firstcut_fileops::ExecutedOp {
-                    kind: firstcut_fileops::FileOpKind::parse(&row.kind)?,
-                    src: row.src.clone(),
-                    dst: row.dst.clone(),
-                    size_bytes: row.size_bytes,
-                    status: if row.status == "done" { "done" } else { "failed" },
-                    error: row.error.clone(),
-                })
-            })
-            .collect();
-        if executed.iter().any(|op| op.is_done() && !op.kind.is_undoable()) {
+        let logged: Vec<(i64, firstcut_fileops::ExecutedOp)> = rows.iter().filter_map(|row| Some((row.id, executed_op(row)?))).collect();
+        if logged.iter().any(|(_, op)| op.is_done() && !op.kind.is_undoable()) {
             return Err(SessionError::CannotUndo("the last Finish run included a permanent delete, which cannot be undone".to_string()));
         }
 
-        let undone = firstcut_fileops::undo_ops(&executed);
-        self.remove_emptied_finish_folders(&executed);
-        {
-            // The run is consumed, so a second "Undo Finish" reverses the one before it instead
-            // of trying the same files again; except a reversal that failed for a reason that can
-            // go away (a file back at the old path, a disk that was not mounted). Those stay in the
-            // log, as the same run, so the next "Undo Finish" retries them. A sidecar change can
-            // never be undone, so keeping it would pin the run forever.
-            let state = self.state();
-            records::clear_file_ops(&state.db, finish_id)?;
-            let now = firstcut_catalog::now_ms();
-            // `undone` runs newest first; the log keeps the original order.
-            let retry = undone.iter().rev().filter(|op| !op.is_done() && op.dst.is_some() && op.kind != firstcut_fileops::FileOpKind::MarkRejected);
-            for (seq, op) in retry.enumerate() {
-                records::log_file_op(
-                    &state.db,
-                    &records::FileOpRow {
-                        id: 0,
-                        finish_id,
-                        seq: seq as i64,
-                        kind: op.kind.as_str().to_string(),
-                        src: op.src.clone(),
-                        dst: op.dst.clone(),
-                        size_bytes: op.size_bytes,
-                        status: "done".to_string(),
-                        error: None,
-                        at_ms: now,
-                    },
-                )?;
+        progress.start(logged.iter().filter(|(_, op)| op.is_done()).count());
+        let mut undone = Vec::new();
+        // The run is consumed, so a second "Undo Finish" reverses the one before it instead of
+        // trying the same files again; except a reversal that failed for a reason that can go away
+        // (a file back at the old path, a disk that was not mounted). Those stay in the log, as the
+        // same run, so the next "Undo Finish" retries them. A sidecar change can never be undone,
+        // so keeping it would pin the run forever.
+        let mut keep_run = false;
+        for (row_id, op) in logged.iter().rev() {
+            if !op.is_done() {
+                continue;
             }
+            if progress.is_cancelled() {
+                keep_run = true;
+                break;
+            }
+            for result in firstcut_fileops::undo_ops(std::slice::from_ref(op)) {
+                let retry = !result.is_done() && result.dst.is_some() && op.kind != firstcut_fileops::FileOpKind::MarkRejected;
+                if retry {
+                    keep_run = true;
+                } else {
+                    records::set_file_op_status(&self.state().db, *row_id, records::FILE_OP_UNDONE, None)?;
+                }
+                undone.push(result);
+            }
+            progress.advance();
+        }
+        let executed: Vec<firstcut_fileops::ExecutedOp> = logged.into_iter().map(|(_, op)| op).collect();
+        self.remove_emptied_finish_folders(&executed);
+        if !keep_run {
+            records::clear_file_ops(&self.state().db, finish_id)?;
         }
         self.after_files_moved();
         Ok(FinishUndo { finish_id: Some(finish_id), summary: firstcut_fileops::summarize(&undone), nothing_to_undo: false })
     }
 
-    /// Marks the top-level folders Finish put files into *inside the shoot*, so a rescan does not
-    /// find the photos it just moved and bring them back into the cull.
-    fn mark_finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp], new_folders: &std::collections::BTreeSet<PathBuf>) {
-        for folder in self.finish_folders(Self::done_destinations(executed)) {
+    /// Whether Undo Finish has a file to put back: the last run is in the log, moved or wrote a
+    /// file, and did not delete permanently. True after a relaunch too, and after a run that was stopped.
+    pub fn can_undo_finish(&self) -> bool {
+        let rows = {
+            let state = self.state();
+            let Ok(Some(finish_id)) = records::last_finish_id(&state.db) else {
+                return false;
+            };
+            records::file_ops(&state.db, finish_id).unwrap_or_default()
+        };
+        let done: Vec<firstcut_fileops::ExecutedOp> = rows.iter().filter_map(executed_op).filter(firstcut_fileops::ExecutedOp::is_done).collect();
+        done.iter().all(|op| op.kind.is_undoable()) && done.iter().any(|op| op.dst.is_some() && op.kind != firstcut_fileops::FileOpKind::MarkRejected)
+    }
+
+    /// Marks the top-level folders Finish is about to put files into *inside the shoot*, so a rescan
+    /// does not find the photos it moved and bring them back into the cull. Returns the folders this
+    /// call marked, with whether it made them.
+    fn mark_finish_folders<'a>(&self, destinations: impl Iterator<Item = &'a str>) -> Vec<(PathBuf, bool)> {
+        let mut marked = Vec::new();
+        for folder in self.finish_folders(destinations) {
             let marker = folder.join(firstcut_meta::meta::FINISH_MARKER);
-            if !marker.exists() {
-                let _ = fs_write_marker(&marker, new_folders.contains(&folder));
+            if marker.exists() {
+                continue;
+            }
+            let new = !folder.exists();
+            // A folder that cannot be made or marked is not an error here: the operations that need
+            // it fail next, each with its own reason.
+            if fs::create_dir_all(&folder).is_ok() && fs_write_marker(&marker, new).is_ok() {
+                marked.push((folder, new));
+            }
+        }
+        marked
+    }
+
+    /// Takes the marker off each folder that no file reached (every operation failed, or the run was
+    /// cancelled first). Without this, photos the user already had in that folder would drop out of
+    /// the cull.
+    fn unmark_unused_finish_folders(&self, marked: &[(PathBuf, bool)], executed: &[firstcut_fileops::ExecutedOp]) {
+        let used = self.finish_folders(Self::done_destinations(executed));
+        for (folder, new) in marked {
+            if used.contains(folder) {
+                continue;
+            }
+            let _ = fs::remove_file(folder.join(firstcut_meta::meta::FINISH_MARKER));
+            if *new {
+                let _ = fs::remove_dir(folder); // only ever removes an empty folder
             }
         }
     }
@@ -2346,6 +2486,86 @@ mod tests {
         assert!(before.is_dir(), "the user's own folder is not removed");
         assert!(!before.join(firstcut_meta::meta::FINISH_MARKER).exists(), "but its marker is, so a scan reads it again");
         assert_eq!(names(folder.path()).len(), 6);
+    }
+
+    fn subfolder_options(name: &str) -> firstcut_fileops::FinishOptions {
+        firstcut_fileops::FinishOptions { unkept: firstcut_fileops::UnkeptAction::MoveToSubfolder(name.to_string()), ..Default::default() }
+    }
+
+    /// The app is killed after two of six files moved: the log was written before the first move, so
+    /// a new session still knows the run, keeps the moved photos out of the cull, and undoes it.
+    #[test]
+    fn a_finish_run_that_was_killed_halfway_can_still_be_undone() {
+        let folder = six_jpegs();
+        let sessions = tempfile::tempdir().unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        let plan = session.plan_finish(&subfolder_options("_Not kept")).unwrap();
+        let run = session.execute_finish(&plan).unwrap();
+        // Put the log and the disk in the state a kill leaves: the first file is recorded, the
+        // second moved but its row was not updated, the rest never started.
+        let rows = records::file_ops(&session.state().db, run.finish_id).unwrap();
+        assert_eq!(rows.len(), 6);
+        for (index, row) in rows.iter().enumerate().skip(1) {
+            records::set_file_op_status(&session.state().db, row.id, records::FILE_OP_PLANNED, None).unwrap();
+            if index >= 2 {
+                fs::rename(row.dst.as_deref().unwrap(), &row.src).unwrap();
+            }
+        }
+        drop(session);
+
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        assert_eq!(session.snapshot().photos.len(), 4, "the two moved photos are not back in the cull");
+        assert!(session.can_undo_finish());
+        let undo = session.undo_finish().unwrap();
+        assert_eq!(undo.summary.done, 2);
+        assert!(undo.summary.is_clean(), "{:?}", undo.summary.failed);
+        assert_eq!(names(folder.path()).len(), 6, "every file is back");
+        assert!(!folder.path().join("_Not kept").exists());
+        assert!(!session.can_undo_finish());
+    }
+
+    #[test]
+    fn a_cancelled_finish_leaves_the_rest_alone_and_undoes_what_it_did() {
+        let folder = six_jpegs();
+        let sessions = tempfile::tempdir().unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        let plan = session.plan_finish(&subfolder_options("_Not kept")).unwrap();
+
+        // Cancelled before the first file: nothing moves, and no marked folder is left behind.
+        let progress = FinishProgress::default();
+        progress.cancel();
+        let run = session.execute_finish_with(&plan, &progress).unwrap();
+        assert_eq!((run.executed.len(), run.skipped), (0, 6));
+        assert_eq!(names(folder.path()).len(), 6);
+        assert!(!folder.path().join("_Not kept").exists());
+        assert!(!session.can_undo_finish());
+
+        // An undo that is cancelled keeps the run, so the next one finishes the job.
+        assert!(session.execute_finish(&plan).unwrap().summary.is_clean());
+        assert_eq!(session.undo_finish_with(&progress).unwrap().summary.done, 0);
+        assert!(session.can_undo_finish());
+        assert_eq!(session.undo_finish().unwrap().summary.done, 6);
+        assert_eq!(names(folder.path()).len(), 6);
+    }
+
+    /// The marker hides a folder from the scan. If no file reached the folder, the photos the user
+    /// already keeps there must stay in the cull.
+    #[test]
+    fn a_finish_that_moved_nothing_does_not_hide_the_folder_it_was_for() {
+        let folder = six_jpegs();
+        let sessions = tempfile::tempdir().unwrap();
+        let mine = folder.path().join("Mine");
+        fs::create_dir(&mine).unwrap();
+        fs::rename(folder.path().join("IMG_0001.JPG"), mine.join("IMG_0001.JPG")).unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        let mut plan = session.plan_finish(&subfolder_options("Mine")).unwrap();
+        for op in &mut plan.ops {
+            op.from.push_str(".gone");
+        }
+        let run = session.execute_finish(&plan).unwrap();
+        assert_eq!(run.summary.done, 0);
+        assert!(!mine.join(firstcut_meta::meta::FINISH_MARKER).exists());
+        assert!(mine.join("IMG_0001.JPG").exists());
     }
 
     #[test]

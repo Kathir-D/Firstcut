@@ -694,13 +694,47 @@ pub fn delete_rating(db: &Db, photo_id: u64) -> Result<()> {
 
 /// Appends one file operation to a Finish run's log. Undo walks `file_ops` in reverse.
 pub fn log_file_op(db: &Db, op: &FileOpRow) -> Result<i64> {
-    let conn = db.conn();
+    insert_file_op(&db.conn(), op)
+}
+
+fn insert_file_op(conn: &rusqlite::Connection, op: &FileOpRow) -> Result<i64> {
     conn.execute(
         "INSERT INTO file_ops (finish_id, seq, kind, src, dst, size_bytes, status, error, at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![op.finish_id, op.seq, op.kind, op.src, op.dst, op.size_bytes as i64, op.status, op.error, op.at_ms,],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Logged, not started. A run that was stopped leaves its last rows like this.
+pub const FILE_OP_PLANNED: &str = "planned";
+/// Put back by Undo Finish.
+pub const FILE_OP_UNDONE: &str = "undone";
+
+/// Logs a whole run in one transaction, before any file is touched, and returns the row ids in the
+/// same order.
+pub fn log_file_ops(db: &Db, ops: &[FileOpRow]) -> Result<Vec<i64>> {
+    let mut conn = db.conn();
+    let tx = conn.transaction()?;
+    let ids = ops.iter().map(|op| insert_file_op(&tx, op)).collect::<Result<Vec<_>>>()?;
+    tx.commit()?;
+    Ok(ids)
+}
+
+/// Records what one logged operation did.
+pub fn finish_file_op(db: &Db, id: i64, status: &str, dst: Option<&str>, size_bytes: u64, error: Option<&str>) -> Result<()> {
+    db.conn().execute(
+        "UPDATE file_ops SET status = ?2, dst = ?3, size_bytes = ?4, error = ?5 WHERE id = ?1",
+        rusqlite::params![id, status, dst, size_bytes as i64, error],
+    )?;
+    Ok(())
+}
+
+/// Marks the operations a cancelled run did not start.
+pub fn skip_planned_file_ops(db: &Db, finish_id: i64) -> Result<()> {
+    db.conn()
+        .execute("UPDATE file_ops SET status = 'skipped' WHERE finish_id = ?1 AND status = ?2", rusqlite::params![finish_id, FILE_OP_PLANNED])?;
+    Ok(())
 }
 
 pub fn set_file_op_status(db: &Db, id: i64, status: &str, error: Option<&str>) -> Result<()> {

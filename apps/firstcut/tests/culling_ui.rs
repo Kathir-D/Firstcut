@@ -336,6 +336,57 @@ fn the_finish_sheet_moves_the_shoot_and_undoes_it() {
     assert_eq!(state.borrow().finish_stage().name(), "hidden");
 }
 
+/// The window's own mode: the files move on another thread, the sheet says so until the report is
+/// in, and the run can still be undone after the sheet was closed.
+#[test]
+fn a_background_finish_reaches_its_report_and_the_summary_offers_the_undo() {
+    let (_sessions, root, mut model) = shoot();
+    model.rate_stars(5);
+    model.set_background_finish(true);
+    let folder = root.path().join("Game1JENKS");
+    let state = std::cell::RefCell::new(model);
+    let screen = std::cell::RefCell::new(CullScreen::new());
+    let bank = bank(&state.borrow(), &[(160, 32, 32), (32, 96, 160), (32, 160, 96)]);
+    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+        let mut model = state.borrow_mut();
+        model.drain_session_messages();
+        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        screen.borrow_mut().show(ui, &mut model, &images);
+    });
+    // `step`, not `run`: the running screen asks for the next frame for as long as it is up.
+    let settle = |harness: &mut egui_kittest::Harness<'_>| {
+        let began = std::time::Instant::now();
+        harness.step();
+        while state.borrow().is_finish_running() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "the run never reported");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            harness.step();
+        }
+        harness.run();
+    };
+
+    harness.run();
+    for label in ["Finish    Cmd+Enter", "Continue", "Choose What Happens Next", "Preview"] {
+        harness.get_by_label(label).click();
+        harness.run();
+    }
+    harness.get_by_label("Finish").click();
+    settle(&mut harness);
+    assert_eq!(state.borrow().finish_stage().name(), "report");
+    assert_eq!(state.borrow().photos().len(), 1);
+    harness.get_by_label("Done").click();
+    harness.run();
+
+    harness.get_by_label("Finish    Cmd+Enter").click();
+    harness.run();
+    harness.get_by_label("Continue").click();
+    harness.run();
+    harness.get_by_label("Undo Last Finish").click();
+    settle(&mut harness);
+    assert_eq!(state.borrow().photos().len(), 3, "every photo is back");
+    assert!(!folder.join("_Not kept").exists());
+}
+
 /// A permanent delete arms the typed gate: the sheet's Finish button stays disabled until the
 /// word is typed, and the model refuses the run as well (tested in the engine).
 #[test]

@@ -153,6 +153,10 @@ pub trait Progress: Send {
 - `undo_finish` reverses every operation of the last Finish run that is reversible. Permanent
   deletes are not reversible, and `FinishPlan::is_undoable()` / `FinishReport.undoable` say so
   before and after the fact.
+- `execute_finish` logs every operation as `planned` before the first file moves and updates each row
+  as its file is handled. After a crash, undo reverses the rows that are done, and the planned moves
+  whose file is at the new path. `execute_finish_with` / `undo_finish_with` take a `FinishProgress`,
+  which reports the count and can stop the run between two files.
 - The Finish plan never overwrites: a destination that already exists, or that another photo in the
   same plan claims, gets a `-2`, `-3`, … suffix before the extension, applied to the whole group.
 - Opening a folder with sidecars but no database imports the ratings from the sidecars.

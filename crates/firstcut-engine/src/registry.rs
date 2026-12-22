@@ -98,8 +98,8 @@ pub const REGISTRY: &[CommandDef] = &[
     CommandDef { id: "finish.preview", description: "Build and show the dry run without touching the disk", params: &[] },
     CommandDef { id: "finish.execute", description: "Run the dry run", params: &[("confirm", r#"the typed word, when the dry run requires one"#)] },
     CommandDef { id: "finish.back", description: "One screen back in the Finish sheet", params: &[] },
-    CommandDef { id: "finish.undo", description: "Reverse the Finish run the report is showing", params: &[] },
-    CommandDef { id: "finish.cancel", description: "Close the Finish sheet without touching anything", params: &[] },
+    CommandDef { id: "finish.undo", description: "Reverse the last Finish run (from its report, or from the summary screen)", params: &[] },
+    CommandDef { id: "finish.cancel", description: "Close the Finish sheet, or stop a run that is moving files", params: &[] },
     CommandDef { id: "finish.state", description: "The Finish sheet's stage and its data, as JSON", params: &[] },
     // Queries
     CommandDef { id: "engine.state", description: "The cursor, phase, counts and last error, as JSON", params: &[] },

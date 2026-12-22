@@ -22,6 +22,8 @@ pub struct FinishSummary {
     pub unvisited_batches: usize,
     pub batch_count: usize,
     pub total_photos: usize,
+    /// An earlier Finish run of this shoot can still be put back, also after a relaunch.
+    pub can_undo_last: bool,
 }
 
 impl FinishSummary {
@@ -52,6 +54,8 @@ pub struct FinishReport {
     pub undoable: bool,
     /// True when this report is the result of an Undo Finish.
     pub was_undo: bool,
+    /// Operations a stopped run did not start. Those files are where they were.
+    pub skipped: usize,
 }
 
 impl FinishReport {
@@ -79,6 +83,15 @@ pub enum FinishStage {
         plan: FinishPlan,
         requires_typed_confirmation: bool,
     },
+    /// The files are moving on another thread. Only the window uses this stage: a surface that did
+    /// not ask for background runs goes straight to the report.
+    Running {
+        summary: FinishSummary,
+        done: usize,
+        total: usize,
+        is_undo: bool,
+        stopping: bool,
+    },
     Report {
         summary: FinishSummary,
         report: FinishReport,
@@ -100,6 +113,7 @@ impl FinishStage {
             FinishStage::Summary(summary)
             | FinishStage::Options { summary, .. }
             | FinishStage::DryRun { summary, .. }
+            | FinishStage::Running { summary, .. }
             | FinishStage::Report { summary, .. }
             | FinishStage::Failed { summary, .. } => Some(summary),
         }
@@ -113,6 +127,7 @@ impl FinishStage {
             FinishStage::Summary(_) => "summary",
             FinishStage::Options { .. } => "options",
             FinishStage::DryRun { .. } => "dryRun",
+            FinishStage::Running { .. } => "running",
             FinishStage::Report { .. } => "report",
             FinishStage::Failed { .. } => "failed",
         }
@@ -140,6 +155,14 @@ impl FinishStage {
                 "undoable": plan.is_undoable(),
                 "requiresTypedConfirmation": requires_typed_confirmation,
             }),
+            FinishStage::Running { summary, done, total, is_undo, stopping } => json!({
+                "stage": "running",
+                "summary": summary_json(summary),
+                "done": done,
+                "total": total,
+                "isUndo": is_undo,
+                "stopping": stopping,
+            }),
             FinishStage::Report { summary, report } => json!({
                 "stage": "report",
                 "summary": summary_json(summary),
@@ -148,6 +171,7 @@ impl FinishStage {
                     "failed": report.failed.iter().map(|(path, reason)| json!({ "path": path, "reason": reason })).collect::<Vec<_>>(),
                     "undoable": report.undoable,
                     "wasUndo": report.was_undo,
+                    "skipped": report.skipped,
                 }
             }),
             FinishStage::Failed { summary, message } => json!({ "stage": "failed", "summary": summary_json(summary), "message": message }),
@@ -170,6 +194,7 @@ fn summary_json(summary: &FinishSummary) -> Value {
         "batchCount": summary.batch_count,
         "totalPhotos": summary.total_photos,
         "isComplete": summary.is_complete(),
+        "canUndoLast": summary.can_undo_last,
     })
 }
 

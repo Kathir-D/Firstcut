@@ -5,10 +5,8 @@
 //! the CLI and the control channel, and it is why the typed `DELETE` gate is enforced in the
 //! model rather than here.
 //!
-//! v1's sheet had six screens — confirm, summary, options, dry run, executing, report — plus a
-//! failure screen. v2 drops the executing screen: `finish.execute` is synchronous, exactly like
-//! v1's backend call, so a progress screen would never paint. Everything else is the same shape,
-//! including the confirm-before-Finish question living in the sheet rather than an alert.
+//! The window runs `finish.execute` and `finish.undo` on their own thread, so the sheet has a running
+//! screen with a Stop button. The CLI and the tests get the report straight back.
 
 use egui::{Color32, RichText};
 use firstcut_engine::finish::{FinishReport, FinishStage, FinishSummary, TYPED_CONFIRMATION, kept_needs_path, unkept_needs_path};
@@ -62,6 +60,9 @@ impl FinishSheet {
                     }
                     FinishStage::DryRun { summary, plan, requires_typed_confirmation, .. } => {
                         dry_run_screen(window, summary, plan, *requires_typed_confirmation, &mut self.typed, &mut actions);
+                    }
+                    FinishStage::Running { done, total, is_undo, stopping, .. } => {
+                        running_screen(window, (*done, *total), *is_undo, *stopping, &mut actions);
                     }
                     FinishStage::Report { summary, report } => report_screen(window, summary, report, &mut actions),
                     FinishStage::Failed { summary, message } => failed_screen(window, summary, message, &mut actions),
@@ -123,6 +124,9 @@ fn summary_screen(window: &mut egui::Ui, summary: &FinishSummary, actions: &mut 
         }
         if row.button("Choose What Happens Next").clicked() {
             actions.push(("finish.options", Json::Null));
+        }
+        if summary.can_undo_last && row.button("Undo Last Finish").clicked() {
+            actions.push(("finish.undo", Json::Null));
         }
     });
 }
@@ -291,8 +295,28 @@ fn dry_run_screen(
     });
 }
 
+fn running_screen(window: &mut egui::Ui, (done, total): (usize, usize), is_undo: bool, stopping: bool, actions: &mut Vec<(&'static str, Json)>) {
+    window.label(RichText::new(if is_undo { "Putting the files back" } else { "Finishing" }).strong().color(FOREGROUND));
+    window.add_space(6.0);
+    let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+    window.add(egui::ProgressBar::new(fraction).desired_width(window.available_width()));
+    window.add_space(4.0);
+    let status = if stopping { "Stopping after this file.".to_string() } else { format!("{done} of {total} file operations") };
+    window.label(RichText::new(status).small().weak());
+    window.add_space(12.0);
+    if window.add_enabled(!stopping, egui::Button::new("Stop")).clicked() {
+        actions.push(("finish.cancel", Json::Null));
+    }
+    window.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+}
+
 fn report_screen(window: &mut egui::Ui, summary: &FinishSummary, report: &FinishReport, actions: &mut Vec<(&'static str, Json)>) {
-    let title = if report.was_undo { "Finish undone" } else { "Finished" };
+    let title = match (report.skipped > 0, report.was_undo) {
+        (true, true) => "Undo stopped",
+        (true, false) => "Finish stopped",
+        (false, true) => "Finish undone",
+        (false, false) => "Finished",
+    };
     window.label(RichText::new(title).strong().color(FOREGROUND));
     window.add_space(4.0);
     if report.was_undo {
@@ -302,9 +326,13 @@ fn report_screen(window: &mut egui::Ui, summary: &FinishSummary, report: &Finish
     }
     window.label(RichText::new(format!("{} kept, {} not kept when the run started.", summary.kept_count(), summary.unkept_count())).small().weak());
 
-    if report.is_clean() {
+    if report.skipped > 0 {
+        let plural = if report.skipped == 1 { " was" } else { "s were" };
+        window.label(RichText::new(format!("{} file operation{plural} not started. Those files did not move.", report.skipped)).color(FOREGROUND));
+    } else if report.is_clean() {
         window.label(RichText::new("Everything went through.").color(KEEP_GREEN));
-    } else {
+    }
+    if !report.is_clean() {
         window.label(
             RichText::new(format!(
                 "{} file{} could not be handled and {} left alone:",

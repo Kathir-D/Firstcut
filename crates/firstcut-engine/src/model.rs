@@ -17,7 +17,7 @@ use firstcut_meta::meta::PhotoMeta;
 use firstcut_types::{ColorLabel, Flag, PhotoId, Rating, RatingMode, Tier};
 
 use crate::keymap::{KeyChord, Keymap, KeymapStore};
-use crate::session::{Cursor, Session, SessionListener, SessionSnapshot};
+use crate::session::{Cursor, FinishProgress, Session, SessionListener, SessionSnapshot};
 
 /// What phase the app is in (app-model.md). `Loading` is v1's first-photo fast path: the
 /// placeholder header has been read and its preview can paint while the full scan runs in the
@@ -173,6 +173,55 @@ pub struct Model {
     waker: Option<Waker>,
     /// The Finish sheet's stage; `Hidden` whenever the culling screen is the surface.
     finish: crate::finish::FinishStage,
+    /// Whether Finish moves the files on its own thread; see [`Model::set_background_finish`].
+    background_finish: bool,
+    /// The run (or undo) that is moving files now.
+    finish_job: Option<FinishJob>,
+}
+
+/// Why another shoot cannot be opened now: two sessions on one database would both move its files.
+const FINISH_RUNNING: &str = "Finish is still moving files. Wait for it to end, or stop it, then open another shoot.";
+
+/// A Finish run, or its undo, on its own thread.
+struct FinishJob {
+    session: Arc<Session>,
+    progress: Arc<FinishProgress>,
+    receiver: std::sync::mpsc::Receiver<Result<crate::finish::FinishReport, String>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// What a [`FinishJob`] does.
+enum FinishWork {
+    Run(firstcut_fileops::FinishPlan),
+    Undo,
+}
+
+impl FinishWork {
+    fn perform(&self, session: &Session, progress: &FinishProgress) -> Result<crate::finish::FinishReport, String> {
+        match self {
+            FinishWork::Run(plan) => {
+                let run = session.execute_finish_with(plan, progress).map_err(|err| err.to_string())?;
+                Ok(crate::finish::FinishReport {
+                    done: run.summary.done,
+                    failed: run.summary.failed,
+                    undoable: run.summary.undoable && run.summary.done > 0,
+                    was_undo: false,
+                    skipped: run.skipped,
+                })
+            }
+            FinishWork::Undo => {
+                let undone = session.undo_finish_with(progress).map_err(|err| err.to_string())?;
+                let handled = undone.summary.done as usize + undone.summary.failed.len();
+                Ok(crate::finish::FinishReport {
+                    done: undone.summary.done,
+                    failed: undone.summary.failed,
+                    undoable: false,
+                    was_undo: true,
+                    skipped: progress.counts().1.saturating_sub(handled),
+                })
+            }
+        }
+    }
 }
 
 impl Model {
@@ -202,6 +251,8 @@ impl Model {
             keymap_store: None,
             waker: None,
             finish: crate::finish::FinishStage::Hidden,
+            background_finish: false,
+            finish_job: None,
         }
     }
 
@@ -421,6 +472,15 @@ impl Model {
         }
     }
 
+    /// Refuses to open another shoot while Finish moves files, and shows why. True when refused.
+    pub fn refuse_open_while_finishing(&mut self) -> bool {
+        if self.is_finish_running() {
+            self.last_error = Some(FINISH_RUNNING.to_string());
+        }
+        self.is_finish_running()
+    }
+
+    /// The error the alert shows, until the user dismisses it.
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
@@ -497,7 +557,9 @@ impl Model {
     /// `canAct` in v1: only in the culling phase, and never mid-swap. M2 adds the first-photo
     /// fast path's provisional state; until then phase == culling is the whole rule.
     pub fn can_act(&self) -> bool {
-        self.phase == Phase::Culling
+        // Not while Finish moves the files: a rating would write a sidecar beside a photo that has
+        // just left the folder.
+        self.phase == Phase::Culling && self.finish_job.is_none()
     }
 
     /// Effective auto-advance: the on-the-fly toggle, then the setting.
@@ -535,6 +597,108 @@ impl Model {
             unvisited_batches: self.batches.iter().filter(|batch| !batch.visited).count(),
             batch_count: self.batches.len(),
             total_photos: self.photos.len(),
+            can_undo_last: self.session.as_ref().is_some_and(|session| session.can_undo_finish()),
+        }
+    }
+
+    /// Asks for Finish (and its undo) to move the files on its own thread, with the `Running` stage
+    /// on screen. The window turns this on: a copy to another disk takes minutes, and it must keep
+    /// painting. The CLI and the tests leave it off and get the report straight back.
+    pub fn set_background_finish(&mut self, on: bool) {
+        self.background_finish = on;
+    }
+
+    /// Whether Finish is moving files right now.
+    pub fn is_finish_running(&self) -> bool {
+        self.finish_job.is_some()
+    }
+
+    fn start_finish_work(&mut self, summary: crate::finish::FinishSummary, work: FinishWork) -> Result<(), String> {
+        let Some(session) = self.session.clone() else {
+            return Err("finish: no shoot is open".to_string());
+        };
+        let progress = Arc::new(FinishProgress::default());
+        if !self.background_finish {
+            let result = work.perform(&session, &progress);
+            return self.show_finish_result(summary, result);
+        }
+        let is_undo = matches!(work, FinishWork::Undo);
+        let total = if let FinishWork::Run(plan) = &work { plan.ops.len() } else { 0 };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (worker, shared, waker) = (Arc::clone(&session), Arc::clone(&progress), self.waker.clone());
+        let thread = std::thread::Builder::new()
+            .name("firstcut-finish".to_string())
+            .spawn(move || {
+                let _ = sender.send(work.perform(&worker, &shared));
+                if let Some(waker) = waker {
+                    waker();
+                }
+            })
+            .map_err(|err| format!("finish: the file thread could not start: {err}"))?;
+        self.finish_job = Some(FinishJob { session, progress, receiver, thread });
+        self.finish = crate::finish::FinishStage::Running { summary, done: 0, total, is_undo, stopping: false };
+        Ok(())
+    }
+
+    fn show_finish_result(
+        &mut self,
+        summary: crate::finish::FinishSummary,
+        result: Result<crate::finish::FinishReport, String>,
+    ) -> Result<(), String> {
+        let outcome = match result {
+            Ok(report) => {
+                self.finish = crate::finish::FinishStage::Report { summary, report };
+                Ok(())
+            }
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                self.finish = crate::finish::FinishStage::Failed { summary, message: message.clone() };
+                Err(message)
+            }
+        };
+        // The files moved (some may have, even in a run that failed), so the catalog is re-read
+        // before the sheet goes back to it.
+        self.sync_from_session();
+        outcome
+    }
+
+    /// Shows how far the run is, and takes its report when it ends.
+    fn poll_finish_job(&mut self) {
+        let Some(job) = self.finish_job.as_ref() else {
+            return;
+        };
+        let result = match job.receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let (handled, all) = job.progress.counts();
+                let cancelled = job.progress.is_cancelled();
+                if let crate::finish::FinishStage::Running { done, total, stopping, .. } = &mut self.finish {
+                    *done = handled;
+                    *total = all.max(*total);
+                    *stopping = cancelled;
+                }
+                return;
+            }
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Finish stopped without a report".to_string()),
+        };
+        let session = self.finish_job.take().map(|job| {
+            let _ = job.thread.join();
+            job.session
+        });
+        // A shoot that was closed meanwhile has no sheet to report to. Its log is in its database.
+        let still_open = matches!((&self.session, &session), (Some(open), Some(ran)) if Arc::ptr_eq(open, ran));
+        let summary = self.finish.summary().cloned();
+        if let (true, Some(summary)) = (still_open, summary) {
+            let _ = self.show_finish_result(summary, result);
+        }
+    }
+
+    /// Stops a run after the file it is on, and waits for that. Called on quit, so the process never
+    /// ends in the middle of a file.
+    pub fn stop_finish_and_wait(&mut self) {
+        if let Some(job) = self.finish_job.take() {
+            job.progress.cancel();
+            let _ = job.thread.join();
         }
     }
 
@@ -653,50 +817,20 @@ impl Model {
         if requires_typed_confirmation && confirmation != Some(crate::finish::TYPED_CONFIRMATION) {
             return Err(format!("finish.execute: type {} to confirm a permanent delete", crate::finish::TYPED_CONFIRMATION));
         }
-        let Some(session) = self.session.as_ref() else {
-            return Err("finish.execute: no shoot is open".to_string());
-        };
-        let run = match session.execute_finish(&plan) {
-            Ok(run) => run,
-            Err(err) => {
-                let message = err.to_string();
-                self.last_error = Some(message.clone());
-                self.finish = crate::finish::FinishStage::Failed { summary, message: message.clone() };
-                return Err(message);
-            }
-        };
-        let report =
-            crate::finish::FinishReport { done: run.summary.done, failed: run.summary.failed, undoable: run.summary.undoable, was_undo: false };
-        self.finish = crate::finish::FinishStage::Report { summary, report };
-        // The files moved, so the catalog is re-read before the sheet's Done goes back to it.
-        self.sync_from_session();
-        Ok(())
+        self.start_finish_work(summary, FinishWork::Run(plan))
     }
 
     /// Reverses the last Finish run. One press per run: the session consumes the log, so a second
-    /// press would reverse an earlier run, which is why `was_undo` exists on the report.
+    /// press would reverse an earlier run, which is why `was_undo` exists on the report. The summary
+    /// screen offers it too, for a run from before the sheet was closed or the app was relaunched.
     pub fn undo_finish(&mut self) -> Result<(), String> {
-        let crate::finish::FinishStage::Report { summary, report } = self.finish.clone() else {
-            return Err("finish.undo: the Finish sheet is not showing a report".to_string());
+        let summary = match self.finish.clone() {
+            crate::finish::FinishStage::Report { summary, report } if report.undoable && !report.was_undo => summary,
+            crate::finish::FinishStage::Summary(summary) if summary.can_undo_last => summary,
+            crate::finish::FinishStage::Report { .. } => return Err("finish.undo: this run cannot be undone".to_string()),
+            _ => return Err("finish.undo: there is no Finish run to undo on this screen".to_string()),
         };
-        if report.was_undo || !report.undoable {
-            return Err("finish.undo: this run cannot be undone".to_string());
-        }
-        let Some(session) = self.session.as_ref() else {
-            return Err("finish.undo: no shoot is open".to_string());
-        };
-        let undone = match session.undo_finish() {
-            Ok(undone) => undone,
-            Err(err) => {
-                let message = err.to_string();
-                self.last_error = Some(message.clone());
-                return Err(message);
-            }
-        };
-        let report = crate::finish::FinishReport { done: undone.summary.done, failed: undone.summary.failed, undoable: false, was_undo: true };
-        self.finish = crate::finish::FinishStage::Report { summary, report };
-        self.sync_from_session();
-        Ok(())
+        self.start_finish_work(summary, FinishWork::Undo)
     }
 
     /// One free step back: dry run → options → summary. Nothing has touched the disk in any of
@@ -722,7 +856,15 @@ impl Model {
 
     /// Closes the sheet. A Finish that moved every photo out leaves nothing to cull, so the model
     /// goes back to Welcome instead of an empty viewer (v1's `cancelFinish`).
+    ///
+    /// While files are moving it asks the run to stop instead: the sheet stays up until it has, and
+    /// then says what was done.
     pub fn cancel_finish(&mut self) {
+        if let Some(job) = self.finish_job.as_ref() {
+            job.progress.cancel();
+            self.poll_finish_job();
+            return;
+        }
         self.finish = crate::finish::FinishStage::Hidden;
         if self.phase == Phase::Culling && self.photos.is_empty() {
             self.close_session();
@@ -768,6 +910,9 @@ impl Model {
 
     /// `open_folder` with the sessions directory chosen (tests, `bench --folder`).
     pub fn open_folder_in(&mut self, folder: &Path, sessions_dir: &Path) -> Result<(), String> {
+        if self.is_finish_running() {
+            return Err(FINISH_RUNNING.to_string());
+        }
         let listener = SessionForwarder { errors: self.pending_errors.clone(), batches: self.pending_batches.clone(), waker: self.waker.clone() };
         let session = Session::open_with(folder, sessions_dir, Arc::new(listener), &self.session_settings()).map_err(|err| {
             self.last_error = Some(err.to_string());
@@ -789,6 +934,9 @@ impl Model {
     ///
     /// A folder with no photograph returns the error before the previous session is touched.
     pub fn begin_open(&mut self, folder: &Path) -> Result<(), String> {
+        if self.is_finish_running() {
+            return Err(FINISH_RUNNING.to_string());
+        }
         let name = firstcut_meta::meta::first_photo_name(folder).ok_or_else(|| format!("no photographs in {}", folder.display()))?;
         let meta = firstcut_meta::meta::read_photo(folder, &name)
             .ok_or_else(|| format!("could not read the first photograph ({name}) in {}", folder.display()))?;
@@ -1397,6 +1545,7 @@ impl Model {
     /// Pulls what the session queued between dispatches: re-batches from the settle pass, and
     /// XMP writer failures (→ `last_error`).
     pub fn drain_session_messages(&mut self) {
+        self.poll_finish_job();
         if let Ok(mut errors) = self.pending_errors.lock() {
             if let Some(latest) = errors.pop() {
                 self.last_error = Some(latest);
@@ -1764,6 +1913,90 @@ mod tests {
         };
         assert!(report.was_undo);
         assert_eq!(model.photos().len(), 3, "undo brings them back into the cull");
+    }
+
+    fn three_photo_model() -> (tempfile::TempDir, tempfile::TempDir, Model) {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        for index in 1..=3u32 {
+            std::fs::write(folder.path().join(format!("IMG_000{index}.CR3")), synthetic(index)).unwrap();
+        }
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.rate_stars(5);
+        (sessions, folder, model)
+    }
+
+    fn walk_to_dry_run(model: &mut Model) {
+        model.start_finish().unwrap();
+        model.confirm_finish().unwrap();
+        model.show_finish_options().unwrap();
+        model.set_finish_options(Some(firstcut_fileops::UnkeptAction::MoveToSubfolder("_Not kept".to_string())), None).unwrap();
+        model.run_finish_dry_run().unwrap();
+    }
+
+    fn wait_for_finish(model: &mut Model) {
+        let began = std::time::Instant::now();
+        while model.is_finish_running() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "the run never reported");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            model.drain_session_messages();
+        }
+    }
+
+    #[test]
+    fn a_background_finish_reports_and_can_be_undone_from_a_later_launch() {
+        let (sessions, folder, mut model) = three_photo_model();
+        model.set_background_finish(true);
+        walk_to_dry_run(&mut model);
+        model.execute_finish(None).unwrap();
+        assert_eq!(model.finish_stage().name(), "running");
+        assert!(!model.can_act(), "no rating while the files move");
+        assert!(model.open_folder_in(folder.path(), sessions.path()).is_err(), "no second session on the same database");
+        wait_for_finish(&mut model);
+        assert_eq!(model.finish_stage().name(), "report");
+        assert_eq!(model.photos().len(), 1);
+        model.cancel_finish();
+        drop(model);
+
+        let mut model = Model::new();
+        model.set_background_finish(true);
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.start_finish().unwrap();
+        model.confirm_finish().unwrap();
+        assert!(model.finish_stage().summary().unwrap().can_undo_last);
+        model.undo_finish().unwrap();
+        wait_for_finish(&mut model);
+        assert_eq!(model.photos().len(), 3, "every photo is back in the cull");
+        assert!(!model.finish_summary().can_undo_last, "and there is nothing left to undo");
+    }
+
+    #[test]
+    fn quitting_during_a_finish_leaves_every_photo_whole_and_undoable() {
+        let (sessions, folder, mut model) = three_photo_model();
+        model.set_background_finish(true);
+        walk_to_dry_run(&mut model);
+        model.execute_finish(None).unwrap();
+        model.stop_finish_and_wait();
+        model.close_session();
+        drop(model);
+
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        if model.finish_summary().can_undo_last {
+            model.start_finish().unwrap();
+            model.confirm_finish().unwrap();
+            model.undo_finish().unwrap();
+        }
+        assert_eq!(model.photos().len(), 3);
+    }
+
+    #[test]
+    fn back_from_the_failure_screen_returns_to_the_options() {
+        let (_sessions, _folder, mut model) = three_photo_model();
+        model.finish = crate::finish::FinishStage::Failed { summary: model.finish_summary(), message: "no".to_string() };
+        model.back_finish().unwrap();
+        assert_eq!(model.finish_stage().name(), "options");
     }
 
     #[test]

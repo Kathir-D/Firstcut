@@ -429,10 +429,13 @@ fn find_changed_session(sessions_dir: &Path, identity: &FolderIdentity) -> Resul
     Ok(best.map(|(path, _)| path))
 }
 
-/// `(relative path, size)` of the photos a session last saw, read without writing anything.
+/// `(relative path, size)` of the photos a session last saw, read without writing anything. When it
+/// last saw none (a Finish moved the whole shoot into its folders), every photo it ever knew: once
+/// files are back, the ratings and the Finish log in this session are still theirs.
 fn read_present_photos(path: &Path) -> Option<Vec<(String, u64)>> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let mut stmt = conn.prepare("SELECT rel_path, file_size FROM photos WHERE present = 1").ok()?;
+    let mut stmt =
+        conn.prepare("SELECT rel_path, file_size FROM photos WHERE present = 1 OR NOT EXISTS (SELECT 1 FROM photos WHERE present = 1)").ok()?;
     let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))).ok()?;
     rows.collect::<rusqlite::Result<Vec<_>>>().ok()
 }

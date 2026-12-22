@@ -264,6 +264,7 @@ impl Shell {
         let raw: Option<Arc<dyn RawDecode>> = firstcut_decode_libraw::backend();
         let wake = ctx.clone();
         model.set_waker(Arc::new(move || wake.request_repaint()));
+        model.set_background_finish(true);
         let mut shell = Self {
             model,
             screen: firstcut_ui::CullScreen::new(),
@@ -306,6 +307,9 @@ impl Shell {
     /// before a scan is paid for. One subfolder opens directly; no subfolders falls through to
     /// the normal scan so the empty-folder error is still the user's answer.
     fn start_open(&mut self, folder: PathBuf) {
+        if self.model.refuse_open_while_finishing() {
+            return;
+        }
         let shoots = card_shoots(&folder);
         if shoots.len() > 1 {
             self.screen.ask_bundle(shoots);
@@ -409,6 +413,11 @@ impl Shell {
         // session is in rather than being scanned into nothing.
         if self.model.phase() == Phase::Loading {
             return None;
+        }
+        // The same while Finish moves files: it re-reads the folder itself when it ends, and the
+        // token is then reconciled after it.
+        if self.model.is_finish_running() {
+            return Some(Duration::from_millis(100));
         }
         if let Some((_, events)) = self.watcher.as_ref() {
             while events.try_recv().is_ok() {
@@ -564,6 +573,7 @@ impl eframe::App for Shell {
     /// Flush the debounced sidecar queue and checkpoint the database on quit (docs/v2-plan.md
     /// §4.2: "flush on quit"). A rating in the last second before closing must not be lost.
     fn on_exit(&mut self) {
+        self.model.stop_finish_and_wait();
         self.model.close_session();
         if let Some(trace) = self.trace.as_mut() {
             use std::io::Write;
