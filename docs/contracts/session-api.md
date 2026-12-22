@@ -153,6 +153,10 @@ pub trait Progress: Send {
 - `undo_finish` reverses every operation of the last Finish run that is reversible. Permanent
   deletes are not reversible, and `FinishPlan::is_undoable()` / `FinishReport.undoable` say so
   before and after the fact.
+- `execute_finish` logs every operation as `planned` before the first file moves and updates each row
+  as its file is handled. After a crash, undo reverses the rows that are done, and the planned moves
+  whose file is at the new path. `execute_finish_with` / `undo_finish_with` take a `FinishProgress`,
+  which reports the count and can stop the run between two files.
 - The Finish plan never overwrites: a destination that already exists, or that another photo in the
   same plan claims, gets a `-2`, `-3`, … suffix before the extension, applied to the whole group.
 - Opening a folder with sidecars but no database imports the ratings from the sidecars.
@@ -233,4 +237,11 @@ does not:
   touched; `undo()` / `redo()` still return one `Change` and now revert a whole group too. Schema v3
   adds `history.group_id` (the group's first `seq`; NULL for a change of its own, which every row
   written before v3 reads as). FFI: `set_ratings(Vec<FfiPhotoRating>)`, `undo_step`, `redo_step`.
-
+- v0.6 (2026-12-22): **batching mode and first-open setup.** Schema v4 adds `session.batching_mode`
+  (`plays` or `bursts`) and `session.setup_done`. A database from before v4 keeps `bursts` and counts
+  as set up, so a folder that was already culled keeps its batches and is not asked. A new folder
+  takes both modes from Settings until `complete_setup(batching, rating)` records the user's answer.
+  After that the folder's own modes win over Settings. `set_batching_mode` cuts again at once and
+  leaves every visited batch as it is. `batches_changed` is called with the session's state locked: a
+  listener must not call back into the session. `replace_batches` stores exactly the batches that the
+  batcher returned, with their visited marks.
