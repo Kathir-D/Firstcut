@@ -15,10 +15,10 @@ body:
     validations:
       required: true
   - type: input
-    id: macos
+    id: system
     attributes:
-      label: macOS version and Mac model
-      placeholder: "macOS 26.0, MacBook Pro M1 Pro, 16 GB"
+      label: System and computer
+      placeholder: "macOS 26.0, MacBook Pro M1 Pro, 16 GB  /  Windows 11, RTX 3060, 32 GB"
     validations:
       required: true
   - type: input

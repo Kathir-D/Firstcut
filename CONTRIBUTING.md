@@ -14,34 +14,38 @@ are in [`docs/contracts/`](docs/contracts/).
 
 ```sh
 git clone https://github.com/Kathir-D/Firstcut.git && cd Firstcut
-scripts/build-app.sh          # Rust core -> Swift bindings -> Xcode project -> dist/Firstcut.app
+cargo run -p firstcut                 # the app
+cargo run -p firstcut-cli -- --help   # the same engine without a window
 ```
 
-Needs Apple Silicon, Xcode, Rust (via rustup) and `brew install xcodegen`.
+`rust-toolchain.toml` selects the Rust version, so you only need `rustup` and these parts:
+
+- **macOS**: the Xcode Command Line Tools. LibRaw is built from source by a crate.
+- **Windows**: the MSVC toolchain and the Visual Studio C++ build tools.
+- **Linux**: a Vulkan driver (or `FIRSTCUT_WGPU_BACKEND=gl`), `libxkbcommon`, `libwayland-client`
+  and `libgl`.
 
 ## Checks
 
-These are exactly what CI runs; please run them before you push.
+These are exactly what CI runs on macOS, Windows and Linux. Run them before you push.
 
 ```sh
-cargo fmt --manifest-path core/Cargo.toml --all --check
-cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path core/Cargo.toml          # also runs on Linux
-
-scripts/generate-project.sh
-xcodebuild -project Firstcut.xcodeproj -scheme Firstcut \
-  -destination 'platform=macOS,arch=arm64' test
+cargo xtask ci        # format, clippy, the crate layers, the asset list and all tests
+cargo xtask smoke     # open a window, paint a few frames, exit
 ```
 
-The Rust core builds and tests on Linux, which is handy for the parsing, batching and file-operation
-work. The Swift app needs a Mac.
+Code outside the tests must not panic, and `unsafe` is allowed in one crate only.
+[AGENTS.md](AGENTS.md) has the full rules.
 
 ## Tests that use real photos
 
 Never commit a photo. Tests that need real files look in `FIRSTCUT_TEST_PHOTOS` and skip themselves
-when it is not set. Because the app is ad-hoc signed, macOS asks for folder access again after every
-rebuild; real-photo tests are therefore opt-in (`FIRSTCUT_ALLOW_PHOTO_TESTS=1`,
-`scripts/test-with-photos.sh`).
+when it is not set:
+
+```sh
+FIRSTCUT_TEST_PHOTOS=/path/to/photos FIRSTCUT_ALLOW_PHOTO_TESTS=1 \
+  cargo test --workspace -- --include-ignored
+```
 
 ## Batching changes
 

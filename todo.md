@@ -4,7 +4,7 @@
 > work needed to ship it. Check items off as they land. When a decision changes, update the
 > **Decisions** table first, then the tasks that depend on it.
 
-**Status (2026-10-30): v2 is feature-complete for the merge gate and green on the 3-OS matrix.**
+**Status (2026-12-22): 2.0.0 is the first release, and v2 is in `main`.**
 The current handoff is [§0.5](#05-handoff-where-the-last-session-stopped); the contract is
 [docs/v2-plan.md](docs/v2-plan.md) and the merge-gate record is
 [docs/parity-checklist.md](docs/parity-checklist.md). Sections below §0.5 are the v1 history that
@@ -187,6 +187,14 @@ below is struck through where finished, and what remains is either in [§0.2](#0
 
 ### 0.5 Handoff: where the last session stopped
 
+> **2026-12-22, latest: v2 is in `main`, and `v2.0.0` is the first release.** The owner merged PR #6
+> and asked for the release and the Homebrew tap. Work now goes on short branches from `main`. How to
+> release is in `packaging/README.md`; `Casks/firstcut.rb` is the source of the cask, and the tap
+> secret is `TAP_DEPLOY_KEY`. The README, `CONTRIBUTING.md` and `ROADMAP.md` are written for 2.0.0.
+> Still open: the Plays labels, two copies of the app on one folder, photos that stay hidden after a
+> killed Finish, `scripts/stress/run.sh`, the packages by hand on Windows and Linux, and the
+> sidecars in Lightroom and Capture One. The text below is from before the merge.
+>
 > **As of 2026-12-22 (v2).** The `v2` branch is the pure-Rust rewrite;
 > **`docs/v2-plan.md` is its contract**, `docs/parity-checklist.md` is the merge-gate record,
 > and agent rules live in `AGENTS.md`. The draft PR is

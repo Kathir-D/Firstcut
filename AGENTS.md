@@ -1,18 +1,17 @@
 # Firstcut v2 — agent notes
 
-The pure-Rust rewrite. **`docs/v2-plan.md` is the contract for this branch** — every
+The pure-Rust rewrite. **`docs/v2-plan.md` is the contract** — every
 decision is recorded there; when reality diverges, the file gets a note in the same
 commit, not a quiet workaround. If a decision looks wrong, stop and ask the owner
 instead of deviating.
 
 ## What runs where
 
-- **Branch**: work on `v2` only. Draft PR v2 → main stays a draft until the owner
-  moves it; agents never merge v2 into `main` (only the owner fast-forwards `main`
-  after the merge gate in the plan's §6). Read-only ops on `main` (`git fetch`,
-  `git log main`, `git diff main…v2`) are fine; nothing else touches it.
+- **Branch**: v2 is in `main` since 2026-12-22 (PR #6), and the `v2` branch is retired.
+  Work on a short branch from `main` and open a PR. Merge it only when the owner asks.
 - **Push after every commit.** Small, single-purpose commits; imperative messages.
-  Never force-push. Tags (`v2.0.0`) and Releases are the owner's.
+  Never force-push. A pushed tag publishes a release and updates the Homebrew tap
+  (`packaging/README.md`), so push one only when the owner asks for that release.
 - **No web/WASM.** The app is native-only on macOS, Windows and Linux
   (owner amendment 1). Do not shape crates for wasm and do not mention it.
 - **Before you stop** for any reason (rate limit, context end, session end): rewrite

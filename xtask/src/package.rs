@@ -5,7 +5,7 @@
 //!
 //! | host | artifact |
 //! | --- | --- |
-//! | macOS | `Firstcut.app` + `firstcut-<version>-macos-<arch>.zip` + a per-arch cask |
+//! | macOS | `Firstcut.app` + `firstcut-<version>-macos-<arch>.zip` + the Homebrew cask (Apple silicon) |
 //! | Windows | `firstcut-<version>-windows-<arch>.zip` |
 //! | Linux | AppImage (when `appimagetool` is present), `.deb` (when `dpkg-deb` is), and a `.tar.gz` |
 //!
@@ -38,7 +38,7 @@ pub fn run() -> Result<(), String> {
     let binary = target_binary()?;
 
     let artifacts = match std::env::consts::OS {
-        "macos" => package_macos(&binary, &out, &base, display_version)?,
+        "macos" => package_macos(&binary, &out, &base, &version, display_version)?,
         "windows" => package_windows(&binary, &out, &base)?,
         "linux" => package_linux(&binary, &out, &base, &version)?,
         other => return Err(format!("packaging is not implemented for `{other}`")),
@@ -57,9 +57,6 @@ pub fn run() -> Result<(), String> {
     std::fs::write(&sums_path, sums).map_err(|e| format!("could not write {}: {e}", sums_path.display()))?;
     println!("package: wrote {}", sums_path.display());
 
-    if cfg!(target_os = "macos") {
-        println!("package: cask stamp: version={display_version} artifact={base}.zip");
-    }
     Ok(())
 }
 
@@ -111,7 +108,7 @@ fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<(), Strin
     if status.success() { Ok(()) } else { Err(format!("`{program} {}` exited {status}", args.join(" "))) }
 }
 
-fn package_macos(binary: &Path, out: &Path, base: &str, display_version: &str) -> Result<Vec<PathBuf>, String> {
+fn package_macos(binary: &Path, out: &Path, base: &str, version: &str, display_version: &str) -> Result<Vec<PathBuf>, String> {
     let app = out.join(format!("{APP_NAME}.app"));
     let _ = std::fs::remove_dir_all(&app);
     let contents = app.join("Contents");
@@ -141,8 +138,13 @@ fn package_macos(binary: &Path, out: &Path, base: &str, display_version: &str) -
     let _ = std::fs::remove_file(&zip);
     run_cmd("ditto", &["-c", "-k", "--sequesterRsrc", "--keepParent", app.to_str().unwrap_or(""), zip.to_str().unwrap_or("")], None)?;
 
-    let cask_path = out.join(format!("{base}.cask.rb"));
-    std::fs::write(&cask_path, cask(display_version, base, &sha256_file(&zip)?))
+    // The cask names the Apple silicon zip, so an Intel build has no cask of its own.
+    if arch_slug() != "arm64" {
+        return Ok(vec![zip]);
+    }
+    let template = std::fs::read_to_string("Casks/firstcut.rb").map_err(|e| format!("could not read Casks/firstcut.rb: {e}"))?;
+    let cask_path = out.join("firstcut.rb");
+    std::fs::write(&cask_path, stamp_cask(&template, version, &sha256_file(&zip)?)?)
         .map_err(|e| format!("could not write {}: {e}", cask_path.display()))?;
     Ok(vec![zip, cask_path])
 }
@@ -178,26 +180,21 @@ fn info_plist(display_version: &str) -> String {
     )
 }
 
-fn cask(version: &str, base: &str, sha: &str) -> String {
-    let arch = if cfg!(target_arch = "aarch64") { "arm" } else { "intel" };
-    let tag = std::env::var("FIRSTCUT_RELEASE_TAG").unwrap_or_else(|_| format!("v{version}"));
-    format!(
-        r#"cask "firstcut" do
-  version "{version}"
-  sha256 "{sha}"
-
-  url "https://github.com/Kathir-D/Firstcut/releases/download/{tag}/{base}.zip"
-  name "Firstcut"
-  desc "Cull a shoot without leaving the keyboard"
-  homepage "https://github.com/Kathir-D/Firstcut"
-
-  depends_on macos: ">= :monterey"
-  depends_on arch: :{arch}
-
-  app "Firstcut.app"
-end
-"#
-    )
+/// Fills in the two placeholders of `Casks/firstcut.rb`. A missing placeholder is an error: a cask
+/// that keeps an old version or checksum would install the wrong file.
+fn stamp_cask(template: &str, version: &str, sha: &str) -> Result<String, String> {
+    let mut cask = template.to_string();
+    for (placeholder, value) in
+        [("version \"0.0.0\"", format!("version \"{version}\"")), ("sha256 \"REPLACE_WITH_RELEASE_SHA256\"", format!("sha256 \"{sha}\""))]
+    {
+        if cask.matches(placeholder).count() != 1 {
+            return Err(format!("Casks/firstcut.rb must contain `{placeholder}` exactly once"));
+        }
+        cask = cask.replace(placeholder, &value);
+    }
+    // The note about the placeholders is for this repository, not for the tap.
+    let start = cask.find("cask \"firstcut\"").ok_or("Casks/firstcut.rb has no `cask \"firstcut\"` line")?;
+    Ok(cask.split_off(start))
 }
 
 fn package_windows(binary: &Path, out: &Path, base: &str) -> Result<Vec<PathBuf>, String> {
@@ -279,12 +276,14 @@ fn package_linux(binary: &Path, out: &Path, base: &str, version: &str) -> Result
         let _ = std::fs::remove_file(&deb);
         let root = out.join("debroot");
         let _ = std::fs::remove_dir_all(&root);
-        for dir in [root.join("DEBIAN"), root.join("usr/bin"), root.join("usr/share/applications"), root.join("usr/share/icons/hicolor/512x512/apps")]
-        {
+        for dir in ["DEBIAN", "usr/bin", "usr/share/applications", "usr/share/doc/firstcut", "usr/share/icons/hicolor/512x512/apps"] {
+            let dir = root.join(dir);
             std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
         }
         copy(binary, &root.join("usr/bin").join(BINARY))?;
         copy(Path::new("assets/branding/firstcut-512.png"), &root.join("usr/share/icons/hicolor/512x512/apps/firstcut.png"))?;
+        copy(Path::new("LICENSE"), &root.join("usr/share/doc/firstcut/copyright"))?;
+        copy(Path::new("THIRD-PARTY-NOTICES.md"), &root.join("usr/share/doc/firstcut/THIRD-PARTY-NOTICES.md"))?;
         std::fs::write(root.join("usr/share/applications/firstcut.desktop"), desktop_entry())
             .map_err(|e| format!("could not write .desktop: {e}"))?;
         std::fs::write(root.join("DEBIAN/control"), deb_control(version)).map_err(|e| format!("could not write control: {e}"))?;
@@ -354,5 +353,19 @@ fn human_size(path: &Path) -> String {
         format!("{:.1} KiB", bytes as f64 / (1 << 10) as f64)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cask_in_the_repository_takes_a_version_and_a_checksum() {
+        let template = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Casks/firstcut.rb")).unwrap();
+        let cask = stamp_cask(&template, "2.0.0", "abc123").unwrap();
+        assert!(cask.starts_with("cask \"firstcut\" do\n  version \"2.0.0\"\n  sha256 \"abc123\"\n"));
+        assert!(!cask.contains("REPLACE_WITH"));
+        assert!(stamp_cask(&cask, "2.0.1", "def456").is_err(), "a cask that is already filled in must not pass");
     }
 }

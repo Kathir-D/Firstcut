@@ -1,0 +1,173 @@
+# Release: a pushed tag `vX.Y.Z` builds, publishes and updates the Homebrew tap.
+#
+# gate     the full CI matrix, on the tagged commit
+# package  one installer set for each OS, with `cargo xtask package`
+# publish  one GitHub Release with all files; it runs only when every OS has built
+# tap      copies the filled-in cask to Kathir-D/homebrew-tap
+#
+# A push to main that touches packaging, or a manual run, stops after `package`.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - Casks/**
+      - packaging/**
+      - xtask/src/package.rs
+      - assets/branding/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: tag and Cargo.toml agree
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"
+            exit 1
+          fi
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+
+  gate:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: gate
+    name: package / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+          - os: windows-latest
+          # 22.04 is the glibc 2.35 floor the .deb and the README promise; building on
+          # ubuntu-latest would silently raise the floor to the runner's glibc.
+          - os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: install Rust toolchain (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Linux — runtime libraries and a portable appimagetool
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon0 libwayland-client0 libgl1 libvulkan1
+          curl -L --fail -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+      - name: Build the installer for this OS
+        env:
+          FIRSTCUT_CODESIGN_IDENTITY: ${{ secrets.FIRSTCUT_CODESIGN_IDENTITY || '-' }}
+        run: cargo xtask package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firstcut-${{ runner.os }}
+          if-no-files-found: error
+          path: |
+            target/package/*.zip
+            target/package/*.AppImage
+            target/package/*.deb
+            target/package/*.tar.gz
+            target/package/firstcut.rb
+
+  publish:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check the file set, write the checksums and the notes
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          cd dist
+          for file in macos-arm64.zip windows-x64.zip linux-x64.AppImage linux-x64.deb; do
+            test -s "firstcut-$version-$file" || { echo "::error::firstcut-$version-$file is missing"; exit 1; }
+          done
+          sha256sum firstcut-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          grep -q "$(sha256sum "firstcut-$version-macos-arm64.zip" | cut -d' ' -f1)" firstcut.rb
+          # The section of this version, up to its "In detail" part or the next version.
+          awk -v head="## [$version]" '
+            index($0, head) == 1 { on = 1; next }
+            on && (/^## \[/ || /^### In detail/) { exit }
+            on { print }' ../CHANGELOG.md > ../notes.md
+          test -s ../notes.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Firstcut ${{ github.ref_name }}
+          body_path: notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/firstcut-*
+            dist/SHA256SUMS.txt
+
+  # Its own job: a failure here must not touch a good release, and it can run again alone.
+  # TAP_DEPLOY_KEY is a deploy key with write access to Kathir-D/homebrew-tap and nothing else.
+  tap:
+    name: update the Homebrew tap
+    needs: publish
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: firstcut-macOS
+          path: dist
+      - env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_DEPLOY_KEY" ]; then
+            echo "::error::TAP_DEPLOY_KEY is not set, so the tap was not updated. The release is up; add the secret and run this job again."
+            exit 1
+          fi
+          KEY="$RUNNER_TEMP/tap_key"
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$KEY" && chmod 600 "$KEY"
+          export GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone --depth 1 git@github.com:Kathir-D/homebrew-tap.git "$RUNNER_TEMP/tap"
+          cp dist/firstcut.rb "$RUNNER_TEMP/tap/Casks/firstcut.rb"
+          cd "$RUNNER_TEMP/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/firstcut.rb
+          # A second run for the same tag has nothing new to commit.
+          if git diff --cached --quiet; then
+            echo "The tap already has firstcut ${GITHUB_REF_NAME#v}."
+            exit 0
+          fi
+          git commit -m "firstcut ${GITHUB_REF_NAME#v}"
+          git push origin HEAD:main
