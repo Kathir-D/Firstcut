@@ -23,7 +23,7 @@ use serde_json::{Value as Json, json};
 use crate::FrameImages;
 use crate::finish_sheet::FinishSheet;
 use crate::input::{chord_from_event, repeatable};
-use crate::marks::{self, marks, rating_summary, tier_line};
+use crate::marks::{self, Picks, marks, rating_summary, tier_line};
 use crate::menu::MenuAction;
 use crate::photos::{Textures, file_name_of};
 use crate::settings_screen::SettingsScreen;
@@ -65,6 +65,7 @@ pub struct WindowChrome {
     pub title_inset: Option<f32>,
 }
 
+pub(crate) const TOOLBAR_HEIGHT: f32 = 52.0;
 const STATUS_HEIGHT: f32 = 28.0;
 
 pub struct CullScreen {
@@ -506,7 +507,7 @@ impl CullScreen {
         let mut new_mode = None;
         let mut new_view = None;
 
-        let height = if self.chrome.title_inset.is_some() { 52.0 } else { 48.0 };
+        let height = if self.chrome.title_inset.is_some() { TOOLBAR_HEIGHT } else { 48.0 };
         let frame = egui::Frame::new().fill(theme::FIELD);
         egui::Panel::top("toolbar").exact_size(height).resizable(false).show_separator_line(false).frame(frame).show(ui, |bar| {
             let area = bar.max_rect();
@@ -553,13 +554,13 @@ impl CullScreen {
             let left = Rect::from_min_max(pos2(left_edge, inner.top()), pos2(right.response.rect.left() - 16.0, inner.bottom()));
             bar.scope_builder(UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |row| {
                 row.spacing_mut().item_spacing.x = 2.0;
-                let (index, count) = (model.current_batch_index(), model.batches().len());
-                if theme::icon_button(row, icon::PREVIOUS, "Previous batch", key(model, "batch.previous", None).as_deref(), None, ready && index > 0)
+                let (number, count) = place_in_shoot(model);
+                if theme::icon_button(row, icon::PREVIOUS, "Previous batch", key(model, "batch.previous", None).as_deref(), None, ready && number > 1)
                     .clicked()
                 {
                     run = Some(("batch.previous", None));
                 }
-                if theme::icon_button(row, icon::NEXT, "Next batch", key(model, "batch.next", None).as_deref(), None, ready && index + 1 < count)
+                if theme::icon_button(row, icon::NEXT, "Next batch", key(model, "batch.next", None).as_deref(), None, ready && number < count)
                     .clicked()
                 {
                     run = Some(("batch.next", None));
@@ -577,7 +578,7 @@ impl CullScreen {
                     let batch = if model.phase() == Phase::Loading {
                         "Reading folder…".to_string()
                     } else {
-                        format!("Batch {} of {}", (index + 1).min(count), theme::number(count))
+                        format!("Batch {} of {}", theme::number(number), theme::number(count))
                     };
                     title.add(line(theme::secondary(batch)));
                 });
@@ -625,7 +626,9 @@ impl CullScreen {
                     slot.spacing_mut().slider_width = 112.0;
                     // Gray: nothing in the cull view is blue.
                     slot.visuals_mut().selection.bg_fill = theme::FAINT;
+                    slot.visuals_mut().widgets.inactive.fg_stroke = egui::Stroke::NONE;
                     let slider = slot.add(egui::Slider::new(&mut self.grid_size, 140.0..=480.0).show_value(false));
+                    theme::paint_knob(slot, &slider, (self.grid_size - 140.0) / (480.0 - 140.0));
                     slider.widget_info(|| WidgetInfo::labeled(Role::Slider, true, "Size of the grid photos"));
                 });
                 right -= 140.0;
@@ -657,7 +660,12 @@ impl CullScreen {
                 }
             }
             if self.hud_visible && model.phase() == Phase::Culling {
-                place(bar, &tier_line(&model.counts_by_tier()), theme::SECONDARY, "counts");
+                place(
+                    bar,
+                    &tier_line(&model.counts_by_tier(), Picks::of(model.photos().iter().map(|photo| &photo.rating), model.settings())),
+                    theme::SECONDARY,
+                    "counts",
+                );
             }
 
             // The left, in what the middle leaves.
@@ -684,7 +692,7 @@ impl CullScreen {
     fn welcome(&mut self, ui: &mut Ui, model: &Model) {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::FIELD)).show(ui, |panel| {
             let area = panel.max_rect();
-            self.title_band(panel, Rect::from_min_size(area.min, vec2(area.width(), 52.0)));
+            self.title_band(panel, Rect::from_min_size(area.min, vec2(area.width(), TOOLBAR_HEIGHT)));
             let recents = model.recents();
             let width = 420.0f32.min(area.width() - 48.0);
             let list = recents.len() as f32 * RECENT_ROW;
@@ -794,7 +802,7 @@ impl CullScreen {
         }
         let Some((unrated, number)) = model.current_batch().map(|batch| {
             let unrated = batch.photo_ids.iter().filter(|id| model.photo(**id).is_some_and(|photo| photo.rating.is_neutral())).count();
-            (unrated, batch.index + 1)
+            (unrated, place_in_shoot(model).0)
         }) else {
             self.reject_dialog = false;
             return;
@@ -862,6 +870,20 @@ pub(crate) fn place_in_batch(model: &Model) -> (usize, usize) {
     let present = |ids: &[PhotoId]| ids.iter().filter(|id| model.photo(**id).is_some()).count();
     let before = batch.photo_ids.get(..=model.current_photo_index()).unwrap_or(&batch.photo_ids);
     (present(before), present(&batch.photo_ids))
+}
+
+/// The current batch's number in the shoot, and how many there are. A batch that Finish emptied
+/// does not count.
+pub(crate) fn place_in_shoot(model: &Model) -> (usize, usize) {
+    let current = model.current_batch_index();
+    let (mut number, mut count) = (0, 0);
+    for (index, batch) in model.batches().iter().enumerate() {
+        if index == current || batch.photo_ids.iter().any(|id| model.photo(*id).is_some()) {
+            count += 1;
+            number = if index <= current { count } else { number };
+        }
+    }
+    (number, count)
 }
 
 /// The message stays until the user closes it. Success clears it in the engine on the next

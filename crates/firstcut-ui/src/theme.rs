@@ -105,6 +105,15 @@ pub(crate) mod icon {
     pub(crate) const PERFORMANCE: char = '\u{e1bf}';
 }
 
+/// Paints an icon with its ink on `center`. A glyph's own box has uneven space around the ink, so
+/// centring that box leaves the icon beside the middle of its button.
+pub(crate) fn paint_icon(painter: &egui::Painter, center: egui::Pos2, glyph: char, size: f32, color: Color32) {
+    let galley = painter.layout_no_wrap(glyph.to_string(), icon_font(size), color);
+    let ink = galley.mesh_bounds;
+    let at = if ink.is_finite() && ink.is_positive() { center - ink.center().to_vec2() } else { center - galley.size() / 2.0 };
+    painter.galley(at, galley, color);
+}
+
 // ---- install ------------------------------------------------------------------------------
 
 /// Whether this context already draws with the app's fonts. Asking for a family that is not
@@ -284,7 +293,7 @@ pub(crate) fn icon_button(ui: &mut Ui, glyph: char, name: &str, key: Option<&str
         ui.painter().rect_filled(rect, 6.0, if selected { PLATE } else { CONTROL });
     }
     let color = if !enabled { FAINT } else { TEXT };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, icon_font(17.0), color);
+    paint_icon(ui.painter(), rect.center(), glyph, 17.0, color);
     focus_ring(ui, &response, rect);
     response.widget_info(|| match on {
         Some(on) => WidgetInfo::selected(Role::Button, enabled, on, name),
@@ -337,9 +346,11 @@ fn segments_of(
         }
         let color = if on { Color32::WHITE } else { TEXT };
         match glyph {
-            Some(glyph) => ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, icon_font(17.0), color),
-            None => ui.painter().text(rect.center(), Align2::CENTER_CENTER, *text, regular(size), color),
-        };
+            Some(glyph) => paint_icon(ui.painter(), rect.center(), *glyph, 17.0, color),
+            None => {
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, *text, regular(size), color);
+            }
+        }
         focus_ring(ui, &response, rect);
         response.widget_info(|| WidgetInfo::selected(Role::Button, true, on, *text));
         if response.clicked() {
@@ -396,7 +407,7 @@ pub(crate) fn check(ui: &mut Ui, on: &mut bool, text: &str) -> bool {
     };
     ui.painter().rect_filled(mark, 4.0, fill);
     if *on {
-        ui.painter().text(mark.center(), Align2::CENTER_CENTER, icon::CHECK, icon_font(12.0), Color32::WHITE);
+        paint_icon(ui.painter(), mark.center(), icon::CHECK, 12.0, Color32::WHITE);
     } else {
         ui.painter().rect_stroke(mark, 4.0, Stroke::new(1.0, FAINT), StrokeKind::Inside);
     }
@@ -451,17 +462,32 @@ pub(crate) fn text_field(ui: &mut Ui, name: &str, value: &mut String, hint: &str
     response
 }
 
-/// A slider with its value written after it.
-pub(crate) fn slider<N: egui::emath::Numeric>(ui: &mut Ui, name: &str, value: &mut N, range: std::ops::RangeInclusive<N>, shown: &str) -> bool {
+/// egui gives a slider's knob the gray of its track. A light knob, drawn over it, does not look
+/// disabled. The numbers are the ones egui places its own knob with.
+pub(crate) fn paint_knob(ui: &Ui, slider: &Response, part: f32) {
+    let radius = slider.rect.height() / 2.5;
+    let track = slider.rect.x_range().shrink(radius);
+    let knob = pos2(egui::lerp(track, part.clamp(0.0, 1.0)), slider.rect.center().y);
+    let gray = if slider.hovered() || slider.dragged() { 236 } else { 206 };
+    ui.painter().circle_filled(knob, radius + 0.5, Color32::from_gray(gray));
+}
+
+/// A slider with its value written after it. The response says whether the value changed and
+/// whether the user holds the knob.
+pub(crate) fn slider<N: egui::emath::Numeric>(ui: &mut Ui, name: &str, value: &mut N, range: std::ops::RangeInclusive<N>, shown: &str) -> Response {
+    let (start, end) = (range.start().to_f64(), range.end().to_f64());
     ui.horizontal(|row| {
         let response = row.scope(|ui| {
             ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_gray(74);
             ui.visuals_mut().widgets.inactive.fg_stroke = Stroke::NONE;
-            ui.add(egui::Slider::new(value, range).show_value(false))
+            let response = ui.add(egui::Slider::new(value, range).show_value(false));
+            let part = (value.to_f64() - start) / (end - start);
+            paint_knob(ui, &response, part as f32);
+            response
         });
         response.inner.widget_info(|| WidgetInfo::labeled(Role::Slider, true, name));
         row.label(secondary(shown));
-        response.inner.changed()
+        response.inner
     })
     .inner
 }
@@ -500,6 +526,11 @@ pub(crate) fn number(value: usize) -> String {
 /// The one frame every dialog uses: centred, no title band, the title in the text column.
 /// Returns what `content` returned. Closing keys belong to the caller.
 pub(crate) fn dialog<R>(ctx: &egui::Context, id: &str, width: f32, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
+    dialog_over(ctx, id, width, title, Color32::from_black_alpha(120), content)
+}
+
+/// A dialog with its own dimming of the window behind it.
+pub(crate) fn dialog_over<R>(ctx: &egui::Context, id: &str, width: f32, title: &str, backdrop: Color32, content: impl FnOnce(&mut Ui) -> R) -> R {
     let width = width.min(ctx.content_rect().width() - 56.0);
     let frame = Frame::new()
         .fill(RAISED)
@@ -507,11 +538,16 @@ pub(crate) fn dialog<R>(ctx: &egui::Context, id: &str, width: f32, title: &str, 
         .corner_radius(10.0)
         .inner_margin(20.0)
         .shadow(ctx.global_style().visuals.window_shadow);
-    Modal::new(egui::Id::unique(("dialog", id)))
-        .backdrop_color(Color32::from_black_alpha(120))
+    let id = egui::Id::unique(("dialog", id));
+    // Centred in the part of the window below the toolbar, so its edge does not cut the toolbar.
+    Modal::new(id)
+        .area(Modal::default_area(id).anchor(Align2::CENTER_CENTER, vec2(0.0, crate::cull::TOOLBAR_HEIGHT / 2.0)))
+        .backdrop_color(backdrop)
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(width);
+            // A list that goes on below its edge says so before the pointer is over it.
+            ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
             if !title.is_empty() {
                 ui.label(RichText::new(title).font(semibold(15.0)).color(TEXT));
                 ui.add_space(4.0);

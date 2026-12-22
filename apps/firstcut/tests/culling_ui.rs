@@ -389,6 +389,9 @@ fn a_background_finish_reaches_its_report_and_the_summary_offers_the_undo() {
         harness.get_by_label(label).click();
         harness.run();
     }
+    // On macOS the temporary folder is opened through a symlink, and the plan has it resolved.
+    let creates = "The folder “_Not kept” will be created.";
+    assert!(harness.query_by_label(creates).is_some(), "the folder is named from the shoot, however the shoot was opened");
     listening.set(false);
     harness.get_by_label("Finish").click();
     harness.step();

@@ -1117,10 +1117,15 @@ impl Model {
         if batch.count() == 0 {
             return;
         }
-        let target = self.current_photo_index as i64 + by as i64;
-        if target >= 0 && (target as usize) < batch.count() {
-            self.set_current_photo(target as usize);
-            return;
+        // A photo that Finish took away keeps its place in the batch for an undo; the cursor
+        // passes over it.
+        let mut target = self.current_photo_index as i64 + by as i64;
+        while let Some(id) = usize::try_from(target).ok().and_then(|index| batch.photo_ids.get(index)) {
+            if self.photo(*id).is_some() || by == 0 {
+                self.set_current_photo(target as usize);
+                return;
+            }
+            target += i64::from(by.signum());
         }
         if self.settings.arrow_behavior == ArrowBehavior::ContinueIntoNextBatch {
             // Leaving forward lands on the next batch's first photo, backward on the previous
@@ -1190,8 +1195,9 @@ impl Model {
     /// crossing into the next batch is the useful behaviour (app-model.md `advance`).
     pub fn advance(&mut self) {
         let Some(batch) = self.current_batch().cloned() else { return };
-        if self.current_photo_index + 1 < batch.count() {
-            self.set_current_photo(self.current_photo_index + 1);
+        let next = batch.photo_ids.iter().enumerate().skip(self.current_photo_index + 1).find(|(_, id)| self.photo(**id).is_some());
+        if let Some((index, _)) = next {
+            self.set_current_photo(index);
             return;
         }
         self.move_batch_selecting(1, Selecting::First);
@@ -1208,18 +1214,28 @@ impl Model {
     }
 
     fn move_batch_selecting(&mut self, by: i32, selecting: Selecting) -> bool {
-        let target = self.current_batch_index as i64 + by as i64;
-        if target < 0 || target as usize >= self.batches.len() {
-            return false;
-        }
-        let position = target as usize;
-        let Some(batch) = self.batches.get(position).cloned() else { return false };
-        self.current_batch_index = position;
-        self.current_photo_index = match selecting {
-            Selecting::First => 0,
-            Selecting::Last => batch.count().saturating_sub(1),
-            Selecting::LastViewed => self.position_of_last_viewed(&batch),
+        // A batch that Finish emptied has nothing to show, so the step goes on to the next one.
+        let mut target = self.current_batch_index as i64 + by as i64;
+        let (position, batch) = loop {
+            let Some(position) = usize::try_from(target).ok() else { return false };
+            let Some(batch) = self.batches.get(position) else { return false };
+            if by == 0 || batch.photo_ids.iter().any(|id| self.photo(*id).is_some()) {
+                break (position, batch.clone());
+            }
+            target += i64::from(by.signum());
         };
+        let is_here = |id: &PhotoId| self.photo(*id).is_some();
+        let first = batch.photo_ids.iter().position(is_here).unwrap_or(0);
+        let photo_index = match selecting {
+            Selecting::First => first,
+            Selecting::Last => batch.photo_ids.iter().rposition(is_here).unwrap_or(0),
+            Selecting::LastViewed => {
+                let viewed = self.position_of_last_viewed(&batch);
+                if batch.photo_ids.get(viewed).is_some_and(is_here) { viewed } else { first }
+            }
+        };
+        self.current_batch_index = position;
+        self.current_photo_index = photo_index;
         self.mark_current_batch_visited();
         self.push_cursor(&batch);
         // Leaving a batch flushes the debounced XMP queue (task.md §6.3; session-api.md).
@@ -1913,6 +1929,52 @@ mod tests {
         };
         assert!(report.was_undo);
         assert_eq!(model.photos().len(), 3, "undo brings them back into the cull");
+    }
+
+    #[test]
+    fn after_a_finish_the_cursor_passes_over_the_photos_that_left() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        for index in 1..=6u32 {
+            std::fs::write(folder.path().join(format!("IMG_000{index}.CR3")), synthetic(index)).unwrap();
+        }
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        let ids: Vec<PhotoId> = model.batches().iter().flat_map(|batch| batch.photo_ids.clone()).collect();
+        let select = |model: &mut Model, id: PhotoId| {
+            let (batch, photo) = model
+                .batches()
+                .iter()
+                .enumerate()
+                .find_map(|(index, batch)| batch.photo_ids.iter().position(|candidate| *candidate == id).map(|photo| (index, photo)))
+                .unwrap();
+            model.select_photo(batch, photo);
+        };
+        let (first, last) = (ids[0], ids[5]);
+        for id in [last, first] {
+            select(&mut model, id);
+            model.rate_stars(5);
+        }
+        select(&mut model, first);
+        walk_to_dry_run(&mut model);
+        model.execute_finish(None).unwrap();
+        model.cancel_finish();
+        assert_eq!(model.photos().len(), 2);
+        assert_eq!(model.current_photo_id(), Some(first));
+
+        model.move_photo(1);
+        assert_eq!(model.current_photo_id(), Some(last), "one arrow press reaches the next photo that is here");
+        model.move_photo(1);
+        assert_eq!(model.current_photo_id(), Some(last), "and stays at the end");
+        model.move_photo(-1);
+        assert_eq!(model.current_photo_id(), Some(first));
+        model.advance();
+        assert_eq!(model.current_photo_id(), Some(last));
+        select(&mut model, first);
+        model.move_batch(1);
+        assert!(model.current_photo().is_some(), "a batch step never lands on an empty batch");
+        model.jump_batch(false);
+        assert_eq!(model.current_photo_id(), Some(first));
     }
 
     fn three_photo_model() -> (tempfile::TempDir, tempfile::TempDir, Model) {

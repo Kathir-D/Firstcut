@@ -134,7 +134,7 @@ fn aspect_of(photo: &PhotoVm) -> f32 {
 /// An empty frame that stays empty says so.
 fn failed_mark(painter: &egui::Painter, id: PhotoId, place: Rect, images: &FrameImages<'_>) {
     if images.failures.contains_key(&id.0) {
-        painter.text(place.center(), Align2::CENTER_CENTER, theme::icon::WARNING, theme::icon_font(16.0), theme::SECONDARY);
+        theme::paint_icon(painter, place.center(), theme::icon::WARNING, 16.0, theme::SECONDARY);
     }
 }
 
@@ -367,16 +367,15 @@ impl CullScreen {
     /// makes a frame current; a double-click opens it.
     pub(crate) fn compare(&mut self, ui: &mut Ui, model: &mut Model, images: &FrameImages<'_>, count: usize) {
         let batch_index = model.current_batch_index();
-        let batch = model.current_batch().map(|batch| batch.photo_ids.clone()).unwrap_or_default();
-        let start = compare_start(model.current_photo_index(), batch.len(), count);
         let current_id = model.current_photo_id();
-        let cells: Vec<Cell> = batch
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(count)
-            .filter_map(|(index, id)| model.photo(*id).map(|photo| Cell::of(model, photo, index)))
-            .collect();
+        let batch: Vec<(usize, PhotoId)> = model
+            .current_batch()
+            .map(|batch| batch.photo_ids.iter().copied().enumerate().filter(|(_, id)| model.photo(*id).is_some()).collect())
+            .unwrap_or_default();
+        let place = batch.iter().position(|(_, id)| Some(*id) == current_id).unwrap_or(0);
+        let start = compare_start(place, batch.len(), count);
+        let cells: Vec<Cell> =
+            batch.iter().skip(start).take(count).filter_map(|(index, id)| model.photo(*id).map(|photo| Cell::of(model, photo, *index))).collect();
         let sensor_edge = model.current_photo().map_or(0, |photo| photo.meta.width.max(photo.meta.height));
         let mut chosen: Option<usize> = None;
         let mut opened = false;
@@ -396,6 +395,11 @@ impl CullScreen {
             let zoomed = self.is_zoomed();
             let height = if zoomed { room.y } else { tallest };
             let top = area.top() + ((room.y - height) / 2.0).max(0.0);
+            // At fit the panes are only as wide as the widest photo, so the eye moves a short way
+            // from one frame to the next. Zoomed in, they use the whole width.
+            let widest = fits.iter().map(|fit| fit.x).fold(160.0, f32::max);
+            let width = if zoomed { width } else { widest.min(width) };
+            let first_left = area.center().x - (width * panes + gap * (panes - 1.0)) / 2.0;
 
             let longest = fits.iter().map(|fit| fit.x.max(fit.y)).fold(0.0, f32::max);
             if std::mem::take(&mut self.zoom_to_native)
@@ -405,7 +409,7 @@ impl CullScreen {
                 self.zoom = target;
             }
             for (position, (cell, fit)) in cells.iter().zip(&fits).enumerate() {
-                let left = area.left() + position as f32 * (width + gap);
+                let left = first_left + position as f32 * (width + gap);
                 let pane = Rect::from_min_size(pos2(left, top), vec2(width, height));
                 let selected = Some(cell.id) == current_id;
                 let response = panel.interact(pane, panel.scope_id().with(("compare", position)), Sense::click_and_drag());
@@ -430,12 +434,15 @@ impl CullScreen {
                     }
                 }
                 // As wide as the photo, so the name and the marks stand below its edges.
-                let row_width = if zoomed || cells.len() == 1 { width } else { fit.x.clamp(160.0_f32.min(width), width) };
+                let row_width = if zoomed { width } else { fit.x.clamp(160.0_f32.min(width), width) };
                 let row = Rect::from_center_size(pos2(pane.center().x, pane.bottom() + 18.0), vec2(row_width, 24.0));
                 if selected && cells.len() > 1 {
                     panel.painter().rect_filled(row, 6.0, theme::PLATE);
                 }
-                self.caption(panel, cell, row.shrink2(vec2(8.0, 2.0)), selected && cells.len() > 1);
+                // One photo has its name and its marks in the status line below already.
+                if cells.len() > 1 {
+                    self.caption(panel, cell, row.shrink2(vec2(8.0, 2.0)), selected);
+                }
 
                 if response.dragged() && zoomed {
                     self.pan += response.drag_delta();

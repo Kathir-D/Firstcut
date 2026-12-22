@@ -75,13 +75,13 @@ pub(crate) fn paint(painter: &Painter, at: Pos2, anchor: Align2, marks: &[Mark],
     for mark in marks {
         let width = width_of(mark);
         let icon = |glyph: char, color: Color32, size: f32| {
-            painter.text(pos2(left + width / 2.0, at.y), Align2::CENTER_CENTER, glyph, theme::icon_font(size), color);
+            theme::paint_icon(painter, pos2(left + width / 2.0, at.y), glyph, size, color);
         };
         match mark {
             Mark::Stars(count) => {
                 for index in 0..*count {
                     let centre = pos2(left + star * (f32::from(index) + 0.5), at.y);
-                    painter.text(centre, Align2::CENTER_CENTER, icon::STAR, theme::icon_font(size), theme::TEXT);
+                    theme::paint_icon(painter, centre, icon::STAR, size, theme::TEXT);
                 }
             }
             Mark::Keep => icon(icon::CHECK, theme::GREEN, size + 2.0),
@@ -121,16 +121,56 @@ pub(crate) fn rating_summary(rating: &Rating, settings: &GeneralSettings) -> Str
     parts.join(", ")
 }
 
+/// The picked photos that Finish does not keep. A pick alone is not a keep, so the counts and the
+/// Finish sheet name these photos instead of calling them unrated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Picks {
+    /// Picked, and nothing else said about them.
+    pub(crate) unrated: usize,
+    pub(crate) not_kept: usize,
+}
+
+impl Picks {
+    pub(crate) fn of<'a>(ratings: impl Iterator<Item = &'a Rating>, settings: &GeneralSettings) -> Self {
+        let mut picks = Self::default();
+        for rating in ratings.filter(|rating| rating.flag == Flag::Pick) {
+            let tier = rating.tier_at(settings.rating_mode, settings.keep_stars);
+            picks.unrated += usize::from(tier == Tier::Unrated);
+            picks.not_kept += usize::from(tier != Tier::Keep);
+        }
+        picks
+    }
+
+    /// The warning for the Finish sheet, or `None` when Finish keeps every pick.
+    pub(crate) fn warning(self, settings: &GeneralSettings) -> Option<String> {
+        let (verb, count) = match self.not_kept {
+            0 => return None,
+            1 => (("has", "is", "It counts"), 1),
+            many => (("have", "are", "They count"), many),
+        };
+        let photos = theme::plural(count, "picked photo");
+        Some(match settings.rating_mode {
+            RatingMode::Stars => {
+                format!("{photos} {} fewer than {} stars. {} as not kept.", verb.0, firstcut_types::clamp_keep_stars(settings.keep_stars), verb.2)
+            }
+            RatingMode::KeepNotKeep => format!("{photos} {} not marked as a keep. {} as not kept.", verb.1, verb.2),
+        })
+    }
+}
+
 /// The shoot's counts for the status line. A count of zero is left out, except what is still to
 /// do.
-pub(crate) fn tier_line(counts: &HashMap<Tier, usize>) -> String {
+pub(crate) fn tier_line(counts: &HashMap<Tier, usize>, picks: Picks) -> String {
     let get = |tier: Tier| counts.get(&tier).copied().unwrap_or(0);
     let mut parts: Vec<String> = [(Tier::Keep, "kept"), (Tier::Good, "good"), (Tier::Maybe, "maybe"), (Tier::Rejected, "rejected")]
         .into_iter()
         .filter(|(tier, _)| get(*tier) > 0)
         .map(|(tier, word)| format!("{} {word}", get(tier)))
         .collect();
-    parts.push(format!("{} unrated", get(Tier::Unrated)));
+    if picks.unrated > 0 {
+        parts.push(format!("{} picked", picks.unrated));
+    }
+    parts.push(format!("{} unrated", get(Tier::Unrated).saturating_sub(picks.unrated)));
     parts.join("   ")
 }
 
@@ -184,8 +224,22 @@ mod tests {
         let mut counts = HashMap::new();
         counts.insert(Tier::Keep, 2);
         counts.insert(Tier::Unrated, 5);
-        assert_eq!(tier_line(&counts), "2 kept   5 unrated");
+        assert_eq!(tier_line(&counts, Picks::default()), "2 kept   5 unrated");
         counts.insert(Tier::Rejected, 1);
-        assert_eq!(tier_line(&counts), "2 kept   1 rejected   5 unrated");
+        assert_eq!(tier_line(&counts, Picks::default()), "2 kept   1 rejected   5 unrated");
+        assert_eq!(tier_line(&counts, Picks { unrated: 3, not_kept: 4 }), "2 kept   1 rejected   3 picked   2 unrated");
+    }
+
+    #[test]
+    fn a_pick_that_finish_does_not_keep_is_named() {
+        let stars = GeneralSettings::default();
+        let pick = |stars: u8| Rating { stars, flag: Flag::Pick, ..Rating::default() };
+        let ratings = [pick(0), pick(2), pick(4), Rating::stars(5), Rating::default()];
+        let picks = Picks::of(ratings.iter(), &stars);
+        assert_eq!(picks, Picks { unrated: 1, not_kept: 2 });
+        assert_eq!(picks.warning(&stars).as_deref(), Some("2 picked photos have fewer than 4 stars. They count as not kept."));
+        let one = Picks { unrated: 1, not_kept: 1 };
+        assert_eq!(one.warning(&keep_mode()).as_deref(), Some("1 picked photo is not marked as a keep. It counts as not kept."));
+        assert_eq!(Picks::of([pick(4)].iter(), &stars).warning(&stars), None);
     }
 }

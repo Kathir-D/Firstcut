@@ -24,6 +24,7 @@ use crate::shortcuts::{GROUPS, command_title};
 use crate::theme::{self, Emphasis, button, check, choice, form_row, icon, slider};
 
 const WIDTH: f32 = 660.0;
+const TAB_WIDTH: f32 = 92.0;
 
 /// The declaration order of `InfoFieldJson` (v1's Set is written back in this order, not a hash
 /// order). The checkboxes follow it too, so the screen and the file agree.
@@ -84,6 +85,8 @@ pub(crate) struct SettingsScreen {
     tab: SettingsTab,
     recording: Option<Recording>,
     status: Option<String>,
+    /// The user holds the slider for the gray behind the photo, so the window is not dimmed.
+    shows_gray: bool,
 }
 
 impl SettingsScreen {
@@ -118,15 +121,17 @@ impl SettingsScreen {
         if !self.visible {
             self.recording = None;
             self.status = None;
+            self.shows_gray = false;
             return None;
         }
         let recorded = self.record(ctx, model);
         let mut pick = None;
-        let done = theme::dialog(ctx, "settings", WIDTH, "", |ui| {
+        let backdrop = if std::mem::take(&mut self.shows_gray) { Color32::TRANSPARENT } else { Color32::from_black_alpha(120) };
+        let done = theme::dialog_over(ctx, "settings", WIDTH, "", backdrop, |ui| {
             self.tab_row(ui);
             theme::divider(ui);
             // One height for every tab, so the window does not jump when the tab changes.
-            let height = (ctx.content_rect().height() - 220.0).clamp(160.0, 420.0);
+            let height = (ctx.content_rect().height() - 232.0).clamp(160.0, 420.0);
             ScrollArea::vertical().id_salt(("settings", self.tab as u8)).max_height(height).min_scrolled_height(height).auto_shrink(false).show(
                 ui,
                 |body| {
@@ -136,7 +141,10 @@ impl SettingsScreen {
                     pick = match self.tab {
                         SettingsTab::General => general_tab(body, model),
                         SettingsTab::Keyboard => self.keyboard_tab(body, model),
-                        SettingsTab::Viewer => viewer_tab(body, model),
+                        SettingsTab::Viewer => {
+                            self.shows_gray = viewer_tab(body, model);
+                            None
+                        }
                         SettingsTab::Metadata => metadata_tab(body, model),
                         SettingsTab::Performance => performance_tab(body, model),
                     };
@@ -179,14 +187,16 @@ impl SettingsScreen {
     fn tab_row(&mut self, ui: &mut Ui) {
         ui.horizontal(|row| {
             row.spacing_mut().item_spacing.x = 4.0;
+            let tabs = TABS.len() as f32;
+            row.add_space(((row.available_width() - tabs * TAB_WIDTH - (tabs - 1.0) * 4.0) / 2.0).max(0.0));
             for (tab, title, glyph) in TABS {
-                let (rect, response) = row.allocate_exact_size(vec2(92.0, 48.0), Sense::click());
+                let (rect, response) = row.allocate_exact_size(vec2(TAB_WIDTH, 48.0), Sense::click());
                 let on = self.tab == tab;
                 if on || response.hovered() {
                     row.painter().rect_filled(rect, 6.0, if on { theme::PLATE } else { theme::CONTROL });
                 }
                 let color = if on { Color32::WHITE } else { theme::TEXT };
-                row.painter().text(rect.center_top() + vec2(0.0, 16.0), Align2::CENTER_CENTER, glyph, theme::icon_font(18.0), color);
+                theme::paint_icon(row.painter(), rect.center_top() + vec2(0.0, 16.0), glyph, 18.0, color);
                 row.painter().text(rect.center_bottom() - vec2(0.0, 12.0), Align2::CENTER_CENTER, title, theme::regular(theme::SMALL), color);
                 if response.has_focus() {
                     row.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.5, theme::TEXT), egui::StrokeKind::Inside);
@@ -313,11 +323,6 @@ fn general_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     changed |= form_row(body, "Rate with", |ui| {
         choice(ui, "Rate with", MENU, &mut general.rating_mode, &[(RatingMode::Stars, "Stars"), (RatingMode::KeepNotKeep, "Keep or not keep")])
     });
-    changed |= form_row(body, "Finish keeps", |ui| {
-        let changed = choice(ui, "Finish keeps", MENU, &mut general.keep_stars, &[(4u8, "4 and 5 stars"), (5u8, "Only 5 stars")]);
-        hint(ui, "For photos rated with stars.");
-        changed
-    });
     theme::divider(body);
     changed |= form_row(body, "After a rating", |ui| check(ui, &mut general.auto_advance, "Go to the next photo"));
     changed |= form_row(body, "At the end of a batch", |ui| {
@@ -335,22 +340,27 @@ fn general_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     });
     theme::divider(body);
 
+    changed |= form_row(body, "Finish keeps", |ui| {
+        let changed = choice(ui, "Finish keeps", MENU, &mut general.keep_stars, &[(4u8, "4 and 5 stars"), (5u8, "Only 5 stars")]);
+        hint(ui, "For photos rated with stars.");
+        changed
+    });
     // Defaults for the sheet's own choices. Changing one here never changes an open sheet; the
     // sheet seeds from these when it opens, exactly like v1's `showFinishOptions`.
     let mut kept_kind = kept_kind_of(&general.finish_kept);
     let mut path = kept_path(&general.finish_kept);
-    let (kept_changed, pick) = kept_row(body, "Finish: kept photos", &mut kept_kind, &mut path, true);
+    let (kept_changed, pick) = kept_row(body, "Kept photos", &mut kept_kind, &mut path, true);
     if kept_changed {
         general.finish_kept = kept_kind.apply(&path);
         changed = true;
     }
     let mut unkept_kind = unkept_kind_of(&general.finish_unkept);
     let mut folder = unkept_folder(&general.finish_unkept);
-    if unkept_row(body, "Finish: the others", &mut unkept_kind, &mut folder) {
+    if unkept_row(body, "Photos not kept", &mut unkept_kind, &mut folder) {
         general.finish_unkept = unkept_kind.apply(&folder);
         changed = true;
     }
-    changed |= form_row(body, "Ask", |ui| {
+    changed |= form_row(body, "Ask first", |ui| {
         let first = check(ui, &mut general.confirm_before_finish, "Before Finish starts");
         let second = check(ui, &mut general.confirm_permanent_delete, "For the word DELETE before files are deleted for good");
         first || second
@@ -366,14 +376,16 @@ fn percent(value: f64) -> String {
     format!("{:.0}%", value * 100.0)
 }
 
-fn viewer_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
+/// Returns true while the user moves the gray behind the photo.
+fn viewer_tab(body: &mut Ui, model: &mut Model) -> bool {
     let mut viewer = model.viewer_settings();
     let mut changed = false;
 
-    changed |= form_row(body, "Gray behind the photo", |ui| {
+    let gray = form_row(body, "Gray behind the photo", |ui| {
         let shown = percent(viewer.background_gray);
         slider(ui, "Gray behind the photo", &mut viewer.background_gray, 0.0..=0.6, &shown)
     });
+    changed |= gray.changed();
     changed |= form_row(body, "Zoom", |ui| check(ui, &mut viewer.zoom_lock, "Keep the zoom on the next photo"));
     changed |= form_row(body, "Status line", |ui| check(ui, &mut viewer.hud_visible, "Show the shoot counts"));
     changed |= form_row(body, "RAW files", |ui| {
@@ -385,11 +397,11 @@ fn viewer_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     changed |= form_row(body, "Focus points", |ui| check(ui, &mut viewer.af_overlay, "Show on every photo"));
     changed |= form_row(body, "Clipped shadows", |ui| {
         let shown = format!("below {}", percent(viewer.clipping_shadow_threshold));
-        slider(ui, "Clipped shadows", &mut viewer.clipping_shadow_threshold, 0.0..=0.2, &shown)
+        slider(ui, "Clipped shadows", &mut viewer.clipping_shadow_threshold, 0.0..=0.2, &shown).changed()
     });
     changed |= form_row(body, "Clipped highlights", |ui| {
         let shown = format!("above {}", percent(viewer.clipping_highlight_threshold));
-        slider(ui, "Clipped highlights", &mut viewer.clipping_highlight_threshold, 0.8..=1.0, &shown)
+        slider(ui, "Clipped highlights", &mut viewer.clipping_highlight_threshold, 0.8..=1.0, &shown).changed()
     });
     theme::divider(body);
     changed |= form_row(body, "Info shows", |ui| {
@@ -418,7 +430,7 @@ fn viewer_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     if changed {
         model.set_viewer_settings(viewer);
     }
-    None
+    gray.is_pointer_button_down_on() || gray.has_focus()
 }
 
 fn metadata_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
@@ -461,11 +473,11 @@ fn performance_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
 
     changed |= form_row(body, "Memory for photos", |ui| {
         let shown = format!("{} of this computer's memory", percent(performance.memory_budget_fraction));
-        slider(ui, "Memory for photos", &mut performance.memory_budget_fraction, 0.1..=0.9, &shown)
+        slider(ui, "Memory for photos", &mut performance.memory_budget_fraction, 0.1..=0.9, &shown).changed()
     });
     changed |= form_row(body, "Photos read at once", |ui| {
         let shown = if performance.decode_threads == 0 { "Automatic".to_string() } else { performance.decode_threads.to_string() };
-        let changed = slider(ui, "Photos read at once", &mut performance.decode_threads, 0..=16, &shown);
+        let changed = slider(ui, "Photos read at once", &mut performance.decode_threads, 0..=16, &shown).changed();
         hint(ui, "Both take effect the next time Firstcut starts.");
         changed
     });
