@@ -1,17 +1,13 @@
-# v2 — the pure-Rust rewrite CI (docs/v2-plan.md §6, M0).
-#
-# Three-OS matrix calling `cargo xtask ci`, plus `cargo xtask smoke`: this
-# matrix is where cross-OS native window creation is actually proven.
-# The v1 Swift/Rust CI (ci.yml) keeps running while `core/` and the old app tree
-# still exist; it is removed on this branch in the same commit as the v1 tree.
+# The gate: `cargo xtask ci` and `cargo xtask smoke` on macOS, Windows and Linux.
+# This matrix is where native window creation is proven on each OS.
 
-name: v2-ci
+name: ci
 
 on:
   push:
-    branches: [main, v2]
+    branches: [main]
     paths: &touched
-      - .github/workflows/v2-ci.yml
+      - .github/workflows/ci.yml
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -24,7 +20,7 @@ on:
       - xtask/**
       - assets/**
   pull_request:
-    branches: [main, v2]
+    branches: [main]
     paths: *touched
   # The release workflow runs this same matrix before it packages anything.
   workflow_call:

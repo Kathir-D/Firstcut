@@ -513,6 +513,10 @@ binary's real floor, not the runner's.
 
 ### Merge gate (owner does this)
 
+> **2026-12-22:** the owner merged `v2` into `main` as one squashed commit (PR #6), and asked for
+> the release `v2.0.0`. The workflows are now `ci.yml` and `release.yml`. The open owner checks in
+> §7 did not block the release; they stay open.
+
 1. Parity checklist fully checked (§7), §5 rows measured and recorded.
 2. All three OS packages build and run from artifacts.
 3. `cargo xtask ci` green on the 3-OS matrix; branch has no red commits. (History note:

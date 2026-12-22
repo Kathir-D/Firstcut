@@ -4,14 +4,39 @@ All notable changes to Firstcut are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
-## [unreleased — v2]
+## [2.0.0] - 2026-12-22
 
-The v2 rewrite lives on the `v2` branch ([docs/v2-plan.md](docs/v2-plan.md)): the core Rust
-logic is a one-way ladder of domain crates (`crates/*`, `apps/firstcut-cli`), the Swift/Xcode
-app tree is gone in favour of the native egui app (`apps/firstcut`), and the never-crash lint
-sweep (§4.5) is enforced across the workspace.
+The first public release of Firstcut, a photo culler for macOS, Windows and Linux.
 
-### Added and changed in v2
+**Install on macOS (Apple silicon):** `brew install --cask kathir-d/tap/firstcut`. For Windows and
+Linux, use the files of the release. The app is not notarized or signed with a certificate, so
+Windows, and macOS after a manual download, can show a warning at the first launch.
+
+### Highlights
+
+- Open a folder, and Firstcut puts the photos in order and splits them into batches: **Plays** for
+  sports, or **Bursts**.
+- Rate, pick or reject each photo with one key, in the loupe, the grid, or two to four photos side by
+  side with the same zoom.
+- The **Batches** overview (`B`) shows the whole shoot, and `⌘L` goes to a batch by its number.
+- Ratings are saved while you work, and go to `.xmp` files. Firstcut does not change the photos.
+- **Finish** lists each file before it moves, copies or deletes something. You can undo a move, also
+  after a restart.
+- RAW, JPEG, PNG, TIFF and HEIC, with a histogram, focus points and a clipping overlay.
+- You can change every shortcut.
+
+### Known limits
+
+- Two copies of the app with the same folder open are not safe, and one can crash.
+- Plays has no measured accuracy yet. If its batches look wrong, use Bursts.
+- If the app is killed during a Finish, photos can stay hidden in the app. No file is lost.
+- The Windows and Linux builds pass the automatic tests, but have had little use by hand.
+- There is no build for Intel Macs.
+
+### In detail
+
+The list below compares this release with the Swift app that came before it. That app had no public
+release.
 
 - Batches are plays by default: snap to whistle plus the celebration right after. Bursts are the
   second mode. Each folder keeps its own mode, and a change leaves the batches you have seen as they
@@ -89,9 +114,9 @@ sweep (§4.5) is enforced across the workspace.
 - The Rust core is covered by workspace tests plus opt-in real-photo tests; the 3-OS CI matrix
   runs `cargo xtask ci` and the window smoke on every push.
 
-## [0.1.0] - unreleased
+## [0.1.0] - not released
 
-The first release.
+The Swift app for macOS, which 2.0.0 replaces.
 
 ### Added
 
@@ -195,4 +220,4 @@ None of these had a reported symptom, which is why they are worth writing down.
 
 ### Known limitations
 
-See [Known limitations](README.md#known-limitations) in the README.
+They were in the README of that version.
