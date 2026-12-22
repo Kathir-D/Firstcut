@@ -123,6 +123,7 @@ fn package_macos(binary: &Path, out: &Path, base: &str, display_version: &str) -
     copy(binary, &macos.join(BINARY))?;
     copy(Path::new("assets/branding/firstcut.icns"), &resources.join("AppIcon.icns"))?;
     copy(Path::new("LICENSE"), &resources.join("LICENSE.txt"))?;
+    copy(Path::new("THIRD-PARTY-NOTICES.md"), &resources.join("THIRD-PARTY-NOTICES.md"))?;
     copy(Path::new("README.md"), &resources.join("README.md"))?;
     std::fs::write(contents.join("Info.plist"), info_plist(display_version)).map_err(|e| format!("could not write Info.plist: {e}"))?;
 
@@ -206,6 +207,7 @@ fn package_windows(binary: &Path, out: &Path, base: &str) -> Result<Vec<PathBuf>
     copy(binary, &dir.join(format!("{BINARY}.exe")))?;
     copy(Path::new("assets/branding/firstcut.ico"), &dir.join("Firstcut.ico"))?;
     copy(Path::new("LICENSE"), &dir.join("LICENSE.txt"))?;
+    copy(Path::new("THIRD-PARTY-NOTICES.md"), &dir.join("THIRD-PARTY-NOTICES.md"))?;
     copy(Path::new("README.md"), &dir.join("README.md"))?;
 
     // Optional Authenticode: the certificate stays out of the repo, in the release
@@ -238,6 +240,7 @@ fn package_linux(binary: &Path, out: &Path, base: &str, version: &str) -> Result
     copy(Path::new("assets/branding/firstcut-512.png"), &icon_dir.join("firstcut.png"))?;
     copy(Path::new("assets/branding/firstcut-512.png"), &appdir.join("firstcut.png"))?;
     copy(Path::new("LICENSE"), &appdir.join("LICENSE.txt"))?;
+    copy(Path::new("THIRD-PARTY-NOTICES.md"), &appdir.join("THIRD-PARTY-NOTICES.md"))?;
     std::fs::write(desktop_dir.join("firstcut.desktop"), desktop_entry()).map_err(|e| format!("could not write .desktop: {e}"))?;
     // appimagetool reads the desktop file from the AppDir root, not only from the installed
     // applications directory; without this it aborts with "Desktop file not found".

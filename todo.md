@@ -204,6 +204,26 @@ below is struck through where finished, and what remains is either in [§0.2](#0
 > - CI runs on `main` too, a tag is packaged only after the 3-OS gate passes, and the workspace
 >   version is `2.0.0`.
 >
+> **2026-12-22 update — both branches are in `v2`.** `ui-redesign` (#9) and `october-features` (#7)
+> are merged. CI, smoke, 710 real-photo tests and the stress run pass on the combined code. In the
+> stress run 600 of 600 held keys arrived and no frame was blank; key to screen p99 was 35.9 ms.
+> `scripts/stress/run.sh` sends held keys to one process, and macOS now drops the repeats, so only
+> the first key arrives there. The run above sent them through the system key path. The script is
+> not fixed yet.
+>
+> - Fixed: ⌘Z after a Finish changed the rating of a photo that had moved, and wrote a stray `.xmp`
+>   in the shoot folder. Undo now stops at such a change until Undo Finish brings the photo back.
+> - `THIRD-PARTY-NOTICES.md` was still v1's list. `scripts/third-party-notices.sh` writes it now, and
+>   the packages contain it.
+> - The last independent UI review **passed**: it does not look AI-made, and there is no blocker. It
+>   did not see Keep mode, labels, overlays, permanent delete, the progress step, errors, menus or a
+>   narrow window. Minor points it still names: the name under a wide photo is far from it in the
+>   grid and in Batches; ⌘Z after a Finish does nothing and says nothing; the Finish dialog changes
+>   its top edge between steps; the folder field and "Choose…" differ by 2 pt; the right column of
+>   the shortcut sheet scrolls while the left one has room; Settings shows two chords in one key
+>   cap and the sheet shows two caps; "⇪Caps Lock" repeats itself; Go to Batch shows the number as a
+>   hint; "Open Path…" looks as strong as "Open Folder…"; "3 stars is now F" reads badly.
+>
 > **2026-12-22 update — the October features.** Branch `october-features` (it includes
 > `ui-redesign` and lands after it) has everything the owner asked for on 2026-10-14: Plays and
 > Bursts, the first-open question, the Batches overview, Go to Batch, the C cycle, Open Recent and
