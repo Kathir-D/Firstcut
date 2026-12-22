@@ -1797,20 +1797,32 @@ impl Session {
         };
         let state = self.state();
         let Some(finish_id) = records::last_finish_id(&state.db)? else { return Ok(false) };
+        use firstcut_fileops::FileOpKind;
         let here = |path: &str| Path::new(path).symlink_metadata().is_ok();
+        // A file that is not at a place in the shoot is gone. At a place outside, its disk can be away.
+        let in_shoot = |dst: &str| !self.finish_folders(std::iter::once((&FileOpKind::Move, dst))).is_empty();
         let mut rows = records::file_ops(&state.db, finish_id)?;
-        for row in &mut rows {
-            // Undo put the file back and was killed before it could write that down.
-            if row.status == "done" && row.kind == "move" && here(&row.src) && !row.dst.as_deref().is_some_and(here) {
-                records::set_file_op_status(&state.db, row.id, records::FILE_OP_UNDONE, None)?;
-                row.status = records::FILE_OP_UNDONE.to_string();
+        // Undo can have reversed a file and been killed before it wrote that down. A run that no undo
+        // has touched is never changed here.
+        if rows.iter().any(|row| row.status == records::FILE_OP_UNDONE) {
+            for row in rows.iter_mut().filter(|row| row.status == "done") {
+                let reversed = match (FileOpKind::parse(&row.kind), row.dst.as_deref()) {
+                    (Some(FileOpKind::Move), Some(dst)) => here(&row.src) && !here(dst) && in_shoot(dst),
+                    (Some(FileOpKind::Trash), Some(dst)) => here(&row.src) && !here(dst),
+                    (Some(FileOpKind::Copy), Some(dst)) => !here(dst) && in_shoot(dst),
+                    _ => false,
+                };
+                if reversed {
+                    records::set_file_op_status(&state.db, row.id, records::FILE_OP_UNDONE, None)?;
+                    row.status = records::FILE_OP_UNDONE.to_string();
+                }
             }
         }
-        // A planned file that is still at its old path was not reached. One that is not there can be
-        // on a disk that is not connected now, so its row stays for a later undo.
-        let over = rows.iter().all(|row| match row.status.as_str() {
-            "done" => false,
-            records::FILE_OP_PLANNED => here(&row.src) && !row.dst.as_deref().is_some_and(here),
+        // The log goes only when no file can still be put back. A planned move whose file is at
+        // neither place can be on a disk that is not connected now, so its row stays.
+        let over = rows.iter().all(|row| match (row.status.as_str(), FileOpKind::parse(&row.kind), row.dst.as_deref()) {
+            ("done", ..) => false,
+            (records::FILE_OP_PLANNED, Some(FileOpKind::Move | FileOpKind::Copy), Some(dst)) => !here(dst) && (here(&row.src) || in_shoot(dst)),
             _ => true,
         });
         if over {
@@ -3306,6 +3318,58 @@ mod tests {
         assert!(session.can_undo_finish());
         assert!(session.undo_finish().unwrap().summary.is_clean());
         assert_eq!(session.snapshot().photos.len(), 6);
+    }
+
+    /// A run that ended well went to another disk. The disk is away, the card is copied in again, and
+    /// the folder is opened: that looks like an undo, but no undo was started.
+    #[test]
+    fn a_new_copy_of_the_card_while_the_disk_is_away_does_not_cost_the_undo() {
+        let folder = six_jpegs();
+        let sessions = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let (out, away) = (disk.path().join("Volume"), disk.path().join("away"));
+        fs::create_dir(&out).unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        // One photo stays, because an empty folder is a new shoot to the next open.
+        session.set_rating(firstcut_batching::batch::photo_id("IMG_0001.JPG"), Rating::stars(5)).unwrap();
+        session.execute_finish(&session.plan_finish(&subfolder_options(out.to_str().unwrap())).unwrap()).unwrap();
+        drop(session);
+        fs::rename(&out, &away).unwrap();
+        for name in names(&away) {
+            fs::copy(away.join(&name), folder.path().join(&name)).unwrap();
+        }
+        drop(Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap());
+        for name in names(&away) {
+            fs::remove_file(folder.path().join(&name)).unwrap();
+        }
+        fs::rename(&away, &out).unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        assert!(session.can_undo_finish());
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert_eq!(session.snapshot().photos.len(), 6);
+    }
+
+    /// An undo of copies was killed after it removed the last one and before it wrote that down.
+    #[test]
+    fn a_killed_undo_of_copies_does_not_leave_a_folder_hidden() {
+        let (folder, sessions, session) = shoot_with_mine();
+        let options = firstcut_fileops::FinishOptions {
+            kept: firstcut_fileops::KeptAction::CopyTo("Mine".to_string()),
+            unkept: firstcut_fileops::UnkeptAction::Nothing,
+            ..Default::default()
+        };
+        let run = session.execute_finish(&session.plan_finish(&options).unwrap()).unwrap();
+        let rows = records::file_ops(&session.state().db, run.finish_id).unwrap();
+        for (index, row) in rows.iter().enumerate() {
+            fs::remove_file(row.dst.as_deref().unwrap()).unwrap();
+            if index > 0 {
+                records::set_file_op_status(&session.state().db, row.id, records::FILE_OP_UNDONE, None).unwrap();
+            }
+        }
+        drop(session);
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        assert_eq!(session.snapshot().photos.len(), 6);
+        assert!(!session.can_undo_finish());
     }
 
     /// While a run holds its lock, another open leaves its log and its markers alone.
