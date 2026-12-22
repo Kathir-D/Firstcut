@@ -670,6 +670,21 @@ fn the_filmstrip_follows_the_cursor_and_draws_only_visible_cells() {
     let name = format!("filmstrip: IMG_{:04}.CR3", index + 1);
     assert!(harness.query_by_label(&name).is_some(), "the current cell is on screen");
     assert!(harness.query_by_label("filmstrip: IMG_0001.CR3").is_none(), "an off-screen cell is not drawn");
+    // A narrower window keeps the current cell in the middle.
+    harness.set_size(egui::vec2(640.0, 420.0));
+    harness.run();
+    let cell = harness.get_by_label(&name).rect();
+    assert!((cell.center().x - 320.0).abs() < 4.0, "the strip follows after a resize: {cell:?}");
+    // The last photo ends at the edge of the strip, at every width.
+    harness.set_size(egui::vec2(1200.0, 760.0));
+    for _ in 0..12 {
+        harness.key_press(egui::Key::ArrowRight);
+    }
+    harness.run();
+    harness.set_size(egui::vec2(640.0, 420.0));
+    harness.run();
+    let last = harness.get_by_label("filmstrip: IMG_0060.CR3").rect();
+    assert!(last.right() <= 640.0 && last.right() > 600.0, "the last photo is all on screen: {last:?}");
 }
 
 /// A photo the decoder gave up on shows why, in the loupe, instead of "Loading…" for ever.
