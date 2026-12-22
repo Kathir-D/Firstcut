@@ -892,6 +892,15 @@ impl Session {
     }
 }
 
+/// The batches without the photos that left the folder. A batch that lost every photo is left out.
+fn present_only(mut batches: Vec<Batch>, present: &std::collections::HashSet<PhotoId>) -> Vec<Batch> {
+    for batch in &mut batches {
+        batch.photo_ids.retain(|id| present.contains(id));
+    }
+    batches.retain(|batch| !batch.photo_ids.is_empty());
+    batches
+}
+
 impl State {
     /// Folds a scan into the database, the id map and the ordinals.
     fn ingest(&mut self, photos: Vec<PhotoMeta>) -> firstcut_catalog::Result<()> {
@@ -1081,20 +1090,17 @@ impl State {
         if self.photos.is_empty() {
             return None;
         }
-        // Only a batch the user has been in is frozen. A photo that left the folder leaves its
-        // batch, and the rest of that batch stays together.
+        // Only a batch the user has been in is frozen. A photo that left the folder is no longer in
+        // the batch on screen, but its row still names it, so the undo of a Finish puts it back in
+        // the batch it left.
         let visited = records::visited_batch_ids(&self.db).ok()?;
-        let mut frozen: Vec<Batch> =
-            records::batches(&self.db).ok()?.into_iter().filter(|row| visited.contains(&row.id)).map(batch_from_row).collect();
+        let stored: Vec<Batch> = records::batches(&self.db).ok()?.into_iter().filter(|row| visited.contains(&row.id)).map(batch_from_row).collect();
         let present: std::collections::HashSet<PhotoId> = self.order.iter().copied().collect();
-        for batch in &mut frozen {
-            batch.photo_ids.retain(|id| present.contains(id));
-        }
-        frozen.retain(|batch| !batch.photo_ids.is_empty());
+        let frozen = present_only(stored.clone(), &present);
         let ordered: Vec<&PhotoMeta> = self.order.iter().filter_map(|id| self.photos.get(&id.0)).collect();
         let outcome = batch_mode(&ordered, &self.sigs, &frozen, Default::default(), Default::default(), self.batching_mode);
 
-        let rows: Vec<BatchRow> = outcome
+        let mut rows: Vec<BatchRow> = outcome
             .batches
             .iter()
             .map(|batch| BatchRow {
@@ -1106,20 +1112,34 @@ impl State {
                 photo_ids: batch.photo_ids.iter().map(|id| id.0).collect(),
             })
             .collect();
-        records::replace_batches(&self.db, &rows).ok()?;
-        // A batch is named after its first photo. A visited batch that lost that photo has a new
-        // name, and it is still a batch the user has been in.
-        for batch in &frozen {
-            if let Some(first) = batch.photo_ids.first()
-                && first.0 != batch.id.0
-                && let Some(renamed) = outcome.batches.iter().find(|new| new.photo_ids.contains(first))
-            {
-                records::mark_visited(&self.db, renamed.id.0, i64::from(renamed.index), None).ok()?;
+        // A batch is named after its first photo. A visited batch that lost that photo, or got it
+        // back, has a new name, and it is still a batch the user has been in.
+        let mut renamed: Vec<(u64, u32)> = Vec::new();
+        for batch in stored {
+            let gone = batch.photo_ids.iter().filter(|id| !present.contains(id)).map(|id| id.0);
+            let here = batch.photo_ids.iter().find(|id| present.contains(id));
+            match here.and_then(|first| rows.iter_mut().find(|row| row.photo_ids.contains(&first.0))) {
+                Some(row) => {
+                    row.photo_ids.extend(gone);
+                    if row.id != batch.id.0 {
+                        renamed.push((row.id, row.index));
+                    }
+                }
+                // Every photo left. The row waits behind the others; no screen shows it.
+                None => {
+                    let photo_ids: Vec<u64> = gone.collect();
+                    let index = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+                    rows.push(BatchRow { id: batch.id.0, index, provisional: false, first_ordinal: 0, last_ordinal: 0, photo_ids });
+                }
             }
+        }
+        records::replace_batches(&self.db, &rows).ok()?;
+        for (id, index) in renamed {
+            records::mark_visited(&self.db, id, i64::from(index), None).ok()?;
         }
         // Read back rather than trusting the outcome: the database is the source of truth, and it
         // is the only thing that knows which batches are frozen.
-        Some(records::batches(&self.db).ok()?.into_iter().map(batch_from_row).collect())
+        Some(present_only(records::batches(&self.db).ok()?.into_iter().map(batch_from_row).collect(), &present))
     }
 
     fn ordinal_of(&self, id: PhotoId) -> Option<i64> {
@@ -2575,6 +2595,33 @@ mod tests {
         assert!(before.is_dir(), "the user's own folder is not removed");
         assert!(!before.join(firstcut_meta::meta::FINISH_MARKER).exists(), "but its marker is, so a scan reads it again");
         assert_eq!(names(folder.path()).len(), 6);
+    }
+
+    #[test]
+    fn undo_finish_puts_the_photos_back_in_the_batches_they_left() {
+        let (_sessions, _folder, session) = session_with(photo_run());
+        let before = session.snapshot().batches;
+        // Each batch loses its first photo, and the second one loses every photo.
+        for batch in &before {
+            session.mark_visited(batch.id).unwrap();
+            for id in batch.photo_ids.iter().skip(1) {
+                let rating = if batch.index == 1 { Rating::default() } else { Rating::stars(5) };
+                session.set_rating(*id, rating).unwrap();
+            }
+        }
+        let run = session.execute_finish(&session.plan_finish(&subfolder_options("_Not kept")).unwrap()).unwrap();
+        assert!(run.summary.is_clean(), "{:?}", run.summary.failed);
+        session.rescan().unwrap();
+        let during = session.snapshot();
+        assert_eq!(during.batches.len(), before.len() - 1, "a batch without photos is not listed");
+        assert_eq!(during.batches[0].photo_ids, before[0].photo_ids[1..]);
+        assert!(during.visited.contains(&during.batches[0].id.0), "it is still a batch the user has been in");
+
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        session.rescan().unwrap();
+        let after = session.snapshot();
+        assert_eq!(after.batches, before.iter().map(|b| Batch { provisional: false, ..b.clone() }).collect::<Vec<_>>());
+        assert!(before.iter().all(|batch| after.visited.contains(&batch.id.0)));
     }
 
     fn subfolder_options(name: &str) -> firstcut_fileops::FinishOptions {
