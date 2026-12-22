@@ -97,7 +97,7 @@ Every action is a `Command`. Keys, menus, toolbar buttons, and gestures all call
 | `rate.starsAndAdvance(1...5)` | ⇧1–⇧5 | Always advances, auto-advance or not |
 | `flag.pick` | P | Stars mode only (`"modes": ["stars"]`) |
 | `keep.toggle` | P | Keep mode only (`"modes": ["keep"]`); remappable separately |
-| `flag.reject` / `flag.unflag` / `flag.toggle` | X / U / ` | Reject wins in both rating modes |
+| `flag.reject` / `flag.unflag` / `flag.toggle` | X / U / ` | Reject wins in both rating modes. A keep removes the reject, and X removes the keep, so a photo has one answer |
 | `label` (red / yellow / green / blue) | 6 / 7 / 8 / 9 | Purple has a command but no default key |
 | `autoAdvance.toggle` | Caps Lock | Session-only override of the setting |
 | `view.loupe` / `view.grid` / `view.compare` | E / G / C | 2-up on C, 3-up on ⌥C, 4-up on ⌥⇧C |

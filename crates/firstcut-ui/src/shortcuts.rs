@@ -4,6 +4,7 @@
 
 use egui::{Rect, RichText, UiBuilder, Vec2, pos2, vec2};
 use firstcut_engine::model::Model;
+use firstcut_types::RatingMode;
 
 use crate::theme::{self, Emphasis};
 
@@ -52,13 +53,12 @@ pub(crate) const GROUPS: &[Group] = &[
                 ],
             ),
             row("Clear the stars", &[("rate.stars", Some(0))]),
-            row("Pick", &[("flag.pick", None)]),
+            row("Pick, or remove the pick", &[("flag.pick", None), ("flag.toggle", None)]),
             row("Keep, or remove the keep", &[("keep.toggle", None)]),
             row("Keep", &[("keep.set", None)]),
             row("Not keep", &[("keep.unset", None)]),
             row("Reject", &[("flag.reject", None)]),
             row("Remove the pick or reject", &[("flag.clear", None)]),
-            row("Pick, or remove the pick", &[("flag.toggle", None)]),
             row("Reject whole batch", &[("batch.reject", None)]),
             row(
                 "Red, yellow, green or blue label",
@@ -107,6 +107,7 @@ pub(crate) fn command_title(command: &str, argument: Option<i64>) -> String {
         ("label.set", Some(7)) => return "Yellow label".to_string(),
         ("label.set", Some(8)) => return "Green label".to_string(),
         ("label.set", Some(9)) => return "Blue label".to_string(),
+        ("flag.toggle", _) => return "Pick, or remove the pick or reject".to_string(),
         ("view.compare", Some(3)) => return "Compare 3".to_string(),
         ("view.compare", Some(4)) => return "Compare 4".to_string(),
         _ => {}
@@ -157,7 +158,9 @@ fn group_rows(ui: &mut egui::Ui, model: &Model, group: &Group, width: f32) {
     ui.add_space(4.0);
     // Only the keys that work now: P picks in Stars mode and keeps in Keep mode.
     let mode = model.settings().rating_mode;
-    for row in group.rows {
+    // Keep mode is about P and X, so its stars and picks come last.
+    let is_late = |row: &&Row| mode == RatingMode::KeepNotKeep && row.keys.iter().any(|(id, _)| id.starts_with("rate.") || *id == "flag.toggle");
+    for row in group.rows.iter().filter(|row| !is_late(row)).chain(group.rows.iter().filter(is_late)) {
         let mut chords = Vec::new();
         for (command, argument) in row.keys {
             for binding in model.keymap().bindings.iter().filter(|binding| binding.is_command(command, *argument) && binding.applies(mode)) {
@@ -172,18 +175,26 @@ fn group_rows(ui: &mut egui::Ui, model: &Model, group: &Group, width: f32) {
         if chords.is_empty() {
             continue;
         }
-        ui.allocate_ui_with_layout(vec2(width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |line| {
-            line.set_min_width(width);
-            line.label(theme::body(row.text));
-            line.with_layout(egui::Layout::right_to_left(egui::Align::Center), |line| {
-                line.spacing_mut().item_spacing = Vec2::splat(4.0);
-                for chord in chords.iter().rev() {
-                    theme::keycap(line, chord);
-                }
-            });
-        });
+        key_line(ui, width, row.text, &chords);
+    }
+    if group.title == "Shoot" {
+        // Not a command of the keymap: the window itself listens for this key.
+        key_line(ui, width, "Keyboard shortcuts", &["?".to_string()]);
     }
     ui.label(RichText::new("").size(4.0));
+}
+
+fn key_line(ui: &mut egui::Ui, width: f32, text: &str, chords: &[String]) {
+    ui.allocate_ui_with_layout(vec2(width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |line| {
+        line.set_min_width(width);
+        line.label(theme::body(text));
+        line.with_layout(egui::Layout::right_to_left(egui::Align::Center), |line| {
+            line.spacing_mut().item_spacing = Vec2::splat(4.0);
+            for chord in chords.iter().rev() {
+                theme::keycap(line, chord);
+            }
+        });
+    });
 }
 
 #[cfg(test)]

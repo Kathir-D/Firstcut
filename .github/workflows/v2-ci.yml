@@ -24,7 +24,7 @@ on:
       - xtask/**
       - assets/**
   pull_request:
-    branches: [main]
+    branches: [main, v2]
     paths: *touched
   # The release workflow runs this same matrix before it packages anything.
   workflow_call:

@@ -25,7 +25,7 @@ use firstcut_types::{RatingMode, Tier};
 use serde_json::{Value as Json, json};
 
 use crate::cull::PickRequest;
-use crate::marks::Picks;
+use crate::marks::{Picks, undecided};
 use crate::theme::{self, Emphasis, button, dialog_buttons, plural};
 
 const WIDTH: f32 = 560.0;
@@ -197,9 +197,10 @@ fn summary_step(
             count_row(ui, "1 or 2 stars", summary.count(Tier::Maybe), 16.0);
         }
         if picks.unrated > 0 {
-            count_row(ui, "Picked, not rated", picks.unrated, 16.0);
+            let stars = settings.rating_mode == RatingMode::Stars;
+            count_row(ui, if stars { "Picked, not rated" } else { "Picked, not marked" }, picks.unrated, 16.0);
         }
-        count_row(ui, "Unrated", summary.count(Tier::Unrated).saturating_sub(picks.unrated), 16.0);
+        count_row(ui, undecided(settings.rating_mode), summary.count(Tier::Unrated).saturating_sub(picks.unrated), 16.0);
         count_row(ui, "Rejected", summary.count(Tier::Rejected), 16.0);
     });
     if let Some(text) = picks_warning {
@@ -242,7 +243,7 @@ fn options_step(ui: &mut Ui, summary: &FinishSummary, options: &FinishOptions, e
     let mut path = kept_path(&options.kept);
 
     ui.add_space(4.0);
-    let (kept_changed, pick) = kept_row(ui, &plural(summary.kept_count(), "kept photo"), &mut kept, &mut path, false);
+    let (kept_changed, pick) = kept_row(ui, &format!("{} kept", theme::number(summary.kept_count())), &mut kept, &mut path, false);
     asked.pick = pick;
     ui.add_space(4.0);
     let unkept_changed = unkept_row(ui, &format!("{} not kept", theme::number(summary.unkept_count())), &mut unkept, &mut folder);
@@ -254,7 +255,7 @@ fn options_step(ui: &mut Ui, summary: &FinishSummary, options: &FinishOptions, e
     }
     dialog_buttons(ui, |row| {
         let ready = options_ready(&options.unkept, &options.kept, &folder, &path);
-        if button(row, "Preview", Emphasis::Default, ready).clicked() || (enter && ready) {
+        if button(row, "Continue", Emphasis::Default, ready).clicked() || (enter && ready) {
             asked.command("finish.preview");
         }
         if button(row, "Back", Emphasis::Plain, true).clicked() {

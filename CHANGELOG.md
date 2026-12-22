@@ -61,6 +61,8 @@ sweep (§4.5) is enforced across the workspace.
   position, the rating and the shoot counts are on one line under the photo. Open Folder uses the
   system panel, and File → Open Path… takes a typed path. C steps through compare 2, compare 3
   and the loupe.
+- Keep and reject replace each other. Before, P on a rejected photo in Keep mode left it rejected,
+  and Finish then moved it out.
 - Windows: the release app has no console window and the exe is signed before it is zipped.
 - Native folder picker via `rfd`, including camera-card roots with multiple rolls asking
   “Choose a Shoot”.

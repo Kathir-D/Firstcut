@@ -170,7 +170,7 @@ fn failed_mark(painter: &egui::Painter, id: PhotoId, place: Rect, images: &Frame
 fn failure_reason(message: &str, file_name: &str) -> String {
     let reason = message.rsplit_once(&format!("{file_name}: ")).map_or(message, |(_, reason)| reason);
     if reason == "has no embedded JPEG to display" {
-        return "The file has no preview that Firstcut can show. It can be damaged or incomplete.".to_string();
+        return "The file has no preview that Firstcut can show. It may be damaged or incomplete.".to_string();
     }
     match reason.strip_prefix("has ") {
         Some(rest) => theme::sentence(&format!("the file has {rest}")),

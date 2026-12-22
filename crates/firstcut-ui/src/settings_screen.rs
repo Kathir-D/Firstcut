@@ -131,7 +131,8 @@ impl SettingsScreen {
             self.tab_row(ui);
             theme::divider(ui);
             // One height for every tab, so the window does not jump when the tab changes.
-            let height = (ctx.content_rect().height() - 232.0).clamp(160.0, 420.0);
+            // The window ends above the marks of the filmstrip, so it does not cut them in half.
+            let height = (ctx.content_rect().height() - 256.0).clamp(160.0, 420.0);
             ScrollArea::vertical().id_salt(("settings", self.tab as u8)).max_height(height).min_scrolled_height(height).auto_shrink(false).show(
                 ui,
                 |body| {
@@ -402,7 +403,7 @@ fn viewer_tab(body: &mut Ui, model: &mut Model) -> bool {
     changed |= form_row(body, "Clipped highlights", |ui| {
         let shown = format!("above {}", percent(viewer.clipping_highlight_threshold));
         let changed = slider(ui, "Clipped highlights", &mut viewer.clipping_highlight_threshold, 0.8..=1.0, &shown).changed();
-        hint(ui, "Red marks one color or more this bright. Blue marks all three colors this dark.");
+        hint(ui, "Red: a highlight in any channel. Blue: a shadow in all three.");
         changed
     });
     theme::divider(body);
