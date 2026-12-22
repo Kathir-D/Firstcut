@@ -9,7 +9,7 @@ name: v2-ci
 
 on:
   push:
-    branches: [v2]
+    branches: [main, v2]
     paths: &touched
       - .github/workflows/v2-ci.yml
       - Cargo.toml
@@ -26,9 +26,11 @@ on:
   pull_request:
     branches: [main]
     paths: *touched
+  # The release workflow runs this same matrix before it packages anything.
+  workflow_call:
 
 concurrency:
-  group: v2-ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

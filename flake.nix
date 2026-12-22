@@ -18,7 +18,7 @@
       packages = forAllSystems (pkgs: rec {
         firstcut = pkgs.rustPlatform.buildRustPackage {
           pname = "firstcut";
-          version = "0.2.0-dev";
+          version = "2.0.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
           # eframe/egui need the pointer/keyboard libraries on Linux

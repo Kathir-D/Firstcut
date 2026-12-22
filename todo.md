@@ -187,11 +187,29 @@ below is struck through where finished, and what remains is either in [§0.2](#0
 
 ### 0.5 Handoff: where the last session stopped
 
-> **As of 2026-12-21 (v2).** The `v2` branch is the pure-Rust rewrite;
+> **As of 2026-12-22 (v2).** The `v2` branch is the pure-Rust rewrite;
 > **`docs/v2-plan.md` is its contract**, `docs/parity-checklist.md` is the merge-gate record,
 > and agent rules live in `AGENTS.md`. The draft PR is
 > https://github.com/Kathir-D/Firstcut/pull/6 (`v2` → `main`); it stays a draft until the
 > owner moves it, and agents never merge.
+>
+> **2026-12-22 update — the pre-merge check.** `cargo xtask ci`, `smoke`, the opt-in real-photo
+> suite and `cargo xtask package` (as `v2.0.0`, macOS) pass. Faults found and fixed:
+>
+> - Finish gave the same folder warning one time per photo and pushed its buttons off the window
+>   (`5f2f09b`). Back to Options on the failure screen did nothing.
+> - Finish wrote its undo log after the last file and blocked the window for the whole run. It now
+>   logs first, runs on its own thread with progress and Stop, and offers Undo Last Finish from the
+>   summary, also after a relaunch (`08aa451`). A shoot that Finish emptied keeps its session.
+> - CI runs on `main` too, a tag is packaged only after the 3-OS gate passes, and the workspace
+>   version is `2.0.0`.
+>
+> **Open for the owner before or after the merge:** the features asked for on 2026-10-14 exist only
+> in the Swift app on `origin/autopilot/firstcut-fixes` (Plays batching mode, first-open prompt, Go
+> to Batch and the batch overview, C as a compare cycle, Open Recent, Close Folder). They are not in
+> v2. `Casks/firstcut.rb` is v1's: `cargo xtask package` writes the real cask, but that one does not
+> clear the quarantine flag as v1's did, and the app is not notarized. On Linux, Move to Trash uses
+> `~/.Trash`, which desktop trash folders do not show. The UI redesign is on branch `ui-redesign`.
 >
 > **2026-12-21 update — a fresh-open stress test, and what it fixed.** 26 commits,
 > `111b2f8`…`80eeec5`. The goal was to prove a cold, fresh open goes through real CR3 shoots

@@ -5,7 +5,7 @@ installer that host expects. It never cross-compiles: the 3-OS release workflow 
 command on macOS, Windows and Linux and attaches the results to one Release.
 
 ```sh
-cargo xtask package                       # this OS, workspace version (e.g. 0.2.0-dev)
+cargo xtask package                       # this OS, workspace version (e.g. 2.0.0)
 FIRSTCUT_VERSION=0.2.0 cargo xtask package # a release build with a clean version
 ```
 

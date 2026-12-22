@@ -950,7 +950,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "firstcut"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "bytemuck",
  "ecolor",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "firstcut-batching"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "firstcut-types",
  "serde",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "firstcut-catalog"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "file-id",
  "firstcut-types",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "firstcut-cli"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "firstcut-batching",
  "firstcut-catalog",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "firstcut-decode"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "bytemuck",
  "firstcut-meta",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "firstcut-decode-libraw"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "firstcut-decode",
  "firstcut-meta",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "firstcut-engine"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "firstcut-batching",
  "firstcut-catalog",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "firstcut-fileops"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "file-id",
  "firstcut-types",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "firstcut-meta"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "file-id",
  "firstcut-types",
@@ -1083,14 +1083,14 @@ dependencies = [
 
 [[package]]
 name = "firstcut-types"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "firstcut-ui"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "egui",
  "firstcut-engine",
@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "firstcut-xmp"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "firstcut-types",
  "tempfile",
@@ -4733,7 +4733,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.2.0-dev"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",

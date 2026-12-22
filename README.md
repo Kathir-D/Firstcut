@@ -17,8 +17,7 @@ you ask for it.
 </div>
 
 > [!IMPORTANT]
-> v2 is the pure-Rust rewrite. It lives on the `v2` branch and in
-> [draft PR #6](https://github.com/Kathir-D/Firstcut/pull/6); `main` still carries v1.
+> v2 is the pure-Rust rewrite and replaces the Swift app (v1), which stays in the git history.
 > The merge gate is in [docs/v2-plan.md](docs/v2-plan.md) §7 and its status is tracked in
 > [docs/parity-checklist.md](docs/parity-checklist.md).
 
