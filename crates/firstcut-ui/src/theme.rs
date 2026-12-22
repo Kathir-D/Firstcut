@@ -561,12 +561,17 @@ pub(crate) fn dialog_over<R>(ctx: &egui::Context, id: &str, width: f32, title: &
         .shadow(ctx.global_style().visuals.window_shadow);
     let id = egui::Id::unique(("dialog", id));
     // Centred in the part of the window below the toolbar, so its edge does not cut the toolbar.
-    Modal::new(id)
+    let room = (ctx.content_rect().height() - crate::cull::TOOLBAR_HEIGHT - 56.0).max(0.0);
+    let before = ctx.memory(|memory| memory.area_rect(id)).map(|rect| rect.size());
+    let shown = Modal::new(id)
         .area(Modal::default_area(id).anchor(Align2::CENTER_CENTER, vec2(0.0, crate::cull::TOOLBAR_HEIGHT / 2.0)))
         .backdrop_color(backdrop)
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(width);
+            // egui counts the free height from the top edge of the last frame, so a list that
+            // grows would take many frames to reach its size.
+            ui.set_max_height(room);
             // A list that goes on below its edge says so before the pointer is over it.
             ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
             fade_scrolled_text(ui);
@@ -575,8 +580,13 @@ pub(crate) fn dialog_over<R>(ctx: &egui::Context, id: &str, width: f32, title: &
                 ui.add_space(4.0);
             }
             content(ui)
-        })
-        .inner
+        });
+    // egui centres an area by its size in the last frame. Without one more frame, a dialog that
+    // changed its height stays off centre until the next input.
+    if before.is_some_and(|size| (size - shown.response.rect.size()).length() > 0.5) {
+        ctx.request_repaint();
+    }
+    shown.inner
 }
 
 /// The button row at the bottom of a dialog. The first button added is the rightmost.

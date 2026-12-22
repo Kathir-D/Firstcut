@@ -76,15 +76,15 @@ fn shell_step(name: &'static str, cmd: &mut Command) -> Step {
             let ok = out.status.success();
             // Both streams matter here: clippy and rustc errors go to stderr, cargo test's
             // `failures:` report (test names + panic messages) goes to stdout. A failing step
-            // echoes both, so the next reader never has to re-run CI to see what broke.
-            let text = if ok {
-                String::from_utf8_lossy(&out.stdout).into_owned()
-            } else {
-                format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+            // echoes both, so the next reader never has to re-run CI to see what broke. Each keeps
+            // its own last lines: a cold build compiles hundreds of crates on stderr, and that
+            // list must not push the test names out.
+            let tail = |stream: &[u8]| {
+                let text = String::from_utf8_lossy(stream);
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                lines.last_page(250).join("\n")
             };
-            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-            let tail = lines.last_page(250).join("\n");
-            (ok, tail)
+            (ok, if ok { tail(&out.stdout) } else { format!("{}\n{}", tail(&out.stdout), tail(&out.stderr)) })
         }
         Err(e) => (false, format!("could not run: {e}")),
     };

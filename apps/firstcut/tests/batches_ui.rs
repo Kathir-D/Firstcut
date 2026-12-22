@@ -331,8 +331,6 @@ fn finish_leaves_the_user_on_a_photo_that_is_still_there() {
     for label in ["Finish…", "Continue", "Continue", "Preview", "Finish", "Done"] {
         window.get_by_label(label).click();
         window.run();
-        // The list of files takes two more frames to give the dialog its height.
-        window.run_steps(2);
     }
     let model = app.model.borrow();
     assert_eq!(model.photos().len(), 1);
