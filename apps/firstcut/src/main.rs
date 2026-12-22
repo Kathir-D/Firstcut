@@ -962,6 +962,8 @@ struct DecodeBank {
     last_navigation: Instant,
     last_current: Option<PhotoId>,
     catalog_revision: u64,
+    /// The [`Model::shoot_revision`] the cached pixels belong to.
+    shoot_revision: u64,
     inflight_limit: usize,
     /// Thumbnails already offered to the batcher. A re-decode after eviction must not submit the
     /// same signature again; the batcher would no-op, but the work is avoidable.
@@ -1010,15 +1012,36 @@ impl DecodeBank {
             last_navigation: Instant::now(),
             last_current: None,
             catalog_revision: u64::MAX,
+            shoot_revision: 0,
             inflight_limit: workers.max(1) * 2,
             signatures_sent: HashSet::new(),
         }
+    }
+
+    /// Another shoot is open. Its photos can have the ids of the last one's, so no pixel, no
+    /// failure and no sent signature may survive. The empty catalog makes the pipeline drop its
+    /// cache and refuse the jobs that still run.
+    fn forget_shoot(&mut self) {
+        self.pipeline.set_catalog(Vec::new());
+        self.catalog_revision = u64::MAX;
+        self.thumbnails.clear();
+        self.previews.clear();
+        self.preview_images.clear();
+        self.displays.clear();
+        self.failures.clear();
+        self.signatures_sent.clear();
+        self.last_current = None;
     }
 
     /// Drains finished decodes, reconciles the catalog when the model says it changed, reports
     /// the focus window, and fills the workers. `true` when pixels arrived.
     fn pump(&mut self, model: &mut Model, viewport: Viewport, zoomed: bool, zoom: f32, covers: &[PhotoId]) -> bool {
         let mut changed = false;
+        // Before the results are read: a late frame of the last shoot must find its job gone.
+        if self.shoot_revision != model.shoot_revision() {
+            self.shoot_revision = model.shoot_revision();
+            self.forget_shoot();
+        }
         loop {
             match self.results.try_recv() {
                 Ok(DecodeResult::Done(job, image, histogram)) => {
@@ -1291,6 +1314,67 @@ mod tests {
         }
         assert!(bank.frame(id).is_none(), "the synthetic photo has no pixels to show");
         assert!(bank.failures.contains_key(&id.0), "the display failure reached the loupe's map");
+    }
+
+    /// A shoot of `count` JPEGs, all one shade, with the names every card starts with.
+    fn shaded_shoot(count: u32, shade: u8) -> tempfile::TempDir {
+        let folder = tempfile::tempdir().expect("folder");
+        for number in 1..=count {
+            let pixels = image::RgbImage::from_pixel(64, 48, image::Rgb([shade; 3]));
+            pixels.save(folder.path().join(format!("IMG_{number:04}.JPG"))).expect("photo");
+        }
+        folder
+    }
+
+    /// Pumps until every photo has its thumbnail and its signature, and returns the shade of the
+    /// first photo's thumbnail.
+    fn shade_after_loading(bank: &mut DecodeBank, model: &mut Model) -> u8 {
+        let ids: Vec<PhotoId> = model.photos().iter().map(|photo| photo.meta.id).collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            bank.pump(model, Viewport::new(800, 600), false, 1.0, &[]);
+            let signatures = model.session_root().map_or(0, |session| session.visual_sig_count());
+            if ids.iter().all(|id| bank.thumbnails.contains_key(&id.0)) && signatures == ids.len() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{} thumbnails, {signatures} signatures of {}", bank.thumbnails.len(), ids.len());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        bank.thumbnails[&ids[0].0].pixels[0].r()
+    }
+
+    /// The photo id is a hash of the file name, and every card starts at IMG_0001. The second
+    /// folder showed the pictures of the first.
+    #[test]
+    fn a_second_folder_with_the_same_file_names_shows_its_own_pictures() {
+        let sessions = tempfile::tempdir().expect("sessions");
+        let (dark, light) = (shaded_shoot(3, 10), shaded_shoot(3, 240));
+        let mut model = Model::new();
+        let mut bank = DecodeBank::new(TierBudgets::default(), 2, None, None);
+        model.open_folder_in(dark.path(), sessions.path()).expect("the first shoot opens");
+        assert!(shade_after_loading(&mut bank, &mut model) < 30);
+
+        // The way the window opens a folder: the first photo at once, the scan behind it.
+        model.begin_open(light.path()).expect("the second shoot starts");
+        bank.pump(&mut model, Viewport::new(800, 600), false, 1.0, &[]);
+        assert!(bank.thumbnails.is_empty() && bank.displays.is_empty(), "nothing of the first shoot is left");
+        model.open_folder_in(light.path(), sessions.path()).expect("the second shoot opens");
+        assert!(shade_after_loading(&mut bank, &mut model) > 220, "the second shoot shows its own pictures");
+    }
+
+    /// The batcher needs the picture signatures of every opening. A reopened folder got none, so
+    /// its batches were cut by time alone until the app was started again.
+    #[test]
+    fn a_folder_opened_again_gets_its_picture_signatures_again() {
+        let sessions = tempfile::tempdir().expect("sessions");
+        let folder = shaded_shoot(3, 90);
+        let mut model = Model::new();
+        let mut bank = DecodeBank::new(TierBudgets::default(), 2, None, None);
+        for _ in 0..2 {
+            model.open_folder_in(folder.path(), sessions.path()).expect("the shoot opens");
+            shade_after_loading(&mut bank, &mut model);
+            model.close_folder().expect("the shoot closes");
+        }
     }
 
     /// The budget is a share of the machine's RAM: an 8 GB laptop must not be asked for the

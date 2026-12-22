@@ -162,6 +162,8 @@ pub struct Model {
     /// its catalog on a change and keeps its cache otherwise, which is what stops a file landing
     /// in the folder from blanking the strip.
     catalog_revision: u64,
+    /// Bumped when the open shoot changes, never by a rescan; see [`Model::shoot_revision`].
+    shoot_revision: u64,
     /// Thumbnails that finished while the full scan was still running: there is no `Session` to
     /// submit them to yet, so they wait here and are handed over by [`Model::load_session`].
     pending_signatures: Vec<(PhotoId, VisualSig)>,
@@ -253,6 +255,7 @@ impl Model {
             pending_batches: Arc::new(Mutex::new(Vec::new())),
             settings_store: None,
             catalog_revision: 0,
+            shoot_revision: 0,
             pending_signatures: Vec::new(),
             signature_worker: None,
             recents: Vec::new(),
@@ -558,6 +561,13 @@ impl Model {
     /// Changes when the photo catalog does; the app's decode bank watches it.
     pub fn catalog_revision(&self) -> u64 {
         self.catalog_revision
+    }
+
+    /// Changes when a shoot is opened or closed, and stays the same through a rescan. A photo id
+    /// is a hash of the file name, and every card starts at IMG_0001: two folders can hold the
+    /// same ids for different pictures. Every cache of pixels drops its content on a change.
+    pub fn shoot_revision(&self) -> u64 {
+        self.shoot_revision
     }
 
     fn photo_before(&self, batch: &BatchVm) -> Option<&PhotoVm> {
@@ -932,6 +942,7 @@ impl Model {
         (self.settings.rating_mode, self.settings.batching_mode) = self.default_modes;
         self.auto_advance_override = None;
         self.catalog_revision = self.catalog_revision.saturating_add(1);
+        self.shoot_revision = self.shoot_revision.saturating_add(1);
     }
 
     /// Re-reads the open session's snapshot into the model without another disk pass. The Finish
@@ -972,6 +983,8 @@ impl Model {
             self.phase = Phase::Welcome;
             err.to_string()
         })?;
+        self.shoot_revision = self.shoot_revision.saturating_add(1);
+        self.pending_signatures.clear();
         self.folder = Some(folder.to_path_buf());
         self.folder_name = folder.file_name().map_or_else(|| folder.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
         self.sessions_dir = Some(sessions_dir.to_path_buf());
@@ -996,6 +1009,9 @@ impl Model {
         // Commit only after the placeholder is in hand: a bad folder must not close a good shoot.
         self.close_session();
         self.session = None;
+        // Signatures of a scan the user did not wait for belong to that folder, not to this one.
+        self.pending_signatures.clear();
+        self.shoot_revision = self.shoot_revision.saturating_add(1);
         let id = meta.id;
         self.folder = Some(folder.to_path_buf());
         self.folder_name = folder.file_name().map_or_else(|| folder.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
@@ -2571,6 +2587,7 @@ mod tests {
         model.go_to_photo(1);
         let cursor = model.current_photo_id().expect("the shoot has photographs");
         let revision = model.catalog_revision();
+        let shoot = model.shoot_revision();
 
         std::fs::write(folder.path().join("IMG_0004.CR3"), synthetic(4)).unwrap();
         model.rescan_folder().expect("the rescan reads the new file");
@@ -2578,5 +2595,6 @@ mod tests {
         assert_eq!(model.photos().len(), 4, "the new photograph is part of the catalog");
         assert_eq!(model.current_photo_id(), Some(cursor), "the cursor follows its photograph by id");
         assert!(model.catalog_revision() > revision, "the decode bank must see a catalog change");
+        assert_eq!(model.shoot_revision(), shoot, "a rescan keeps the pictures that are already on screen");
     }
 }

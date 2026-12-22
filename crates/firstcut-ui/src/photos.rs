@@ -55,6 +55,8 @@ const LOADING_NOTE: Duration = Duration::from_millis(250);
 pub(crate) struct Textures {
     map: HashMap<TextureKey, TextureHandle>,
     order: VecDeque<TextureKey>,
+    /// The [`Model::shoot_revision`] these belong to.
+    shoot: u64,
 }
 
 impl Textures {
@@ -64,8 +66,19 @@ impl Textures {
         load_texture(&mut self.map, ctx, id, pixels).id()
     }
 
+    /// A photo id is a hash of the file name, so another shoot can use the same ids for other
+    /// pictures: nothing survives a change of shoot.
+    fn enter_shoot(&mut self, revision: u64) {
+        if self.shoot != revision {
+            self.shoot = revision;
+            self.map.clear();
+            self.order.clear();
+        }
+    }
+
     /// Photos that left the shoot no longer need their GPU memory; a rescan can drop hundreds.
     pub(crate) fn forget_missing(&mut self, model: &Model) {
+        self.enter_shoot(model.shoot_revision());
         let map = &mut self.map;
         map.retain(|(id, _), _| model.photo(PhotoId(*id)).is_some());
         self.order.retain(|key| map.contains_key(key));
@@ -940,5 +953,19 @@ mod tests {
         // The same size again is a cache hit, not a third upload.
         assert_eq!(load_texture(&mut textures, &ctx, 7, &thumb).id(), thumb_id);
         assert_eq!(textures.len(), 2);
+    }
+
+    /// Every card starts at IMG_0001, so another shoot's photo can ask for a texture that the
+    /// last shoot uploaded.
+    #[test]
+    fn another_shoot_starts_with_no_textures() {
+        let ctx = egui::Context::default();
+        let mut textures = Textures::default();
+        textures.enter_shoot(1);
+        textures.paint(&ctx, 7, &Arc::new(egui::ColorImage::new([4, 3], vec![Color32::BLACK; 12])));
+        textures.enter_shoot(1);
+        assert_eq!(textures.map.len(), 1, "the open shoot keeps its textures");
+        textures.enter_shoot(2);
+        assert!(textures.map.is_empty() && textures.order.is_empty());
     }
 }
