@@ -421,7 +421,7 @@ fn check_step(
                             line.label(theme::note(file_name(&op.from), theme::TEXT));
                             let after = match (&op.to, &op.kind) {
                                 (Some(to), FileOpKind::Move | FileOpKind::Copy) => {
-                                    format!("{} {}", verb(&op.kind), place_name(Path::new(to).parent(), folder))
+                                    format!("{} {}", verb(&op.kind), parent_name(to))
                                 }
                                 _ => verb(&op.kind).to_string(),
                             };
@@ -550,7 +550,7 @@ fn readable(warning: &str, folder: Option<&Path>) -> (String, bool) {
     }
     let creates = text.strip_suffix(" does not exist yet, it will be created").map(|name| {
         // The line above has the whole path of a folder outside the shoot.
-        let name = if Path::new(name).is_absolute() { file_name(name) } else { name.to_string() };
+        let name = if Path::new(name).has_root() { file_name(name) } else { name.to_string() };
         format!("The folder “{name}” will be created.")
     });
     let matters = creates.is_none() && !text.starts_with("Kept list: ");
@@ -799,6 +799,11 @@ fn options_ready(unkept: &UnkeptAction, kept: &KeptAction, folder: &str, path: &
 
 fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned())
+}
+
+/// The name of the folder a file goes into. A row of the list has no room for the whole path.
+fn parent_name(path: &str) -> String {
+    Path::new(path).parent().map(|folder| file_name(&folder.to_string_lossy())).unwrap_or_default()
 }
 
 /// A place Finish writes to: short inside the shoot, the whole path outside it. Two disks can each
