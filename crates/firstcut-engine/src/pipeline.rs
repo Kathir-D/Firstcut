@@ -146,6 +146,16 @@ impl Viewport {
     }
 }
 
+/// Zoomed decodes come in steps of this many pixels, so a pinch does not ask for a new decode at
+/// every frame of the gesture.
+const ZOOM_STEP: u32 = 1024;
+
+/// The edge to ask the decoder for: [`zoomed_edge`] rounded up to a whole step.
+fn zoom_request(fit: u32, full: u32, zoom: f32) -> u32 {
+    let shown = zoomed_edge(fit, full, zoom);
+    if shown <= fit { shown } else { shown.div_ceil(ZOOM_STEP).saturating_mul(ZOOM_STEP).min(full.max(fit)) }
+}
+
 /// The longest edge a zoomed view actually displays: the fitted edge scaled by `zoom`, never
 /// beyond the sensor's own long edge. This keeps a 2× laptop view from decoding all 24 MP.
 pub fn zoomed_edge(fit: u32, full: u32, zoom: f32) -> u32 {
@@ -276,9 +286,10 @@ pub struct Pipeline<V> {
     /// take a display bitmap with it.
     lru: HashMap<Tier, VecDeque<Key>>,
     pending: HashMap<Key, Pending>,
-    /// The largest edge this key has ever produced. Once a decode returns the same (source is
-    /// smaller than the request), asking again cannot help; this is how the pipeline settles.
-    best_edge: HashMap<Key, u32>,
+    /// The edge of a decode that came back smaller than the request: all that the source has.
+    /// Asking again cannot help; this is how the pipeline settles. A decode that gave what was
+    /// asked for says nothing about the source, so a later zoom may still ask for more.
+    source_edge: HashMap<Key, u32>,
     failed: HashSet<Key>,
     bytes: HashMap<Tier, usize>,
     pinned: HashSet<Key>,
@@ -311,7 +322,7 @@ impl<V> Pipeline<V> {
             cache: HashMap::new(),
             lru: HashMap::new(),
             pending: HashMap::new(),
-            best_edge: HashMap::new(),
+            source_edge: HashMap::new(),
             failed: HashSet::new(),
             bytes: HashMap::new(),
             pinned: HashSet::new(),
@@ -354,7 +365,7 @@ impl<V> Pipeline<V> {
         let next: HashMap<PhotoId, Source> = sources.into_iter().map(|source| (source.meta.id, source)).collect();
         self.swept.retain(|id| next.contains_key(id));
         self.cache.retain(|key, _| next.contains_key(&key.id));
-        self.best_edge.retain(|key, _| next.contains_key(&key.id));
+        self.source_edge.retain(|key, _| next.contains_key(&key.id));
         self.failed.retain(|key| next.contains_key(&key.id));
         self.pending.retain(|key, _| next.contains_key(&key.id));
         for tier in [Tier::Thumbnail, Tier::Preview, Tier::Display, Tier::ExactRaw] {
@@ -463,7 +474,9 @@ impl<V> Pipeline<V> {
         if key.tier == Tier::Thumbnail {
             self.swept.insert(key.id);
         }
-        self.best_edge.insert(key, self.best_edge.get(&key).copied().unwrap_or(0).max(edge));
+        if edge < job.target_edge {
+            self.source_edge.insert(key, edge);
+        }
         let bytes = (self.bytes_of)(&value);
         self.store(key, Entry { value, bytes, edge });
         match job.tier {
@@ -521,6 +534,13 @@ impl<V> Pipeline<V> {
     /// reading what is on screen does not distort the LRU.
     pub fn peek(&self, id: PhotoId, tier: Tier) -> Option<&V> {
         self.cache.get(&Key { id, tier }).map(|entry| &entry.value)
+    }
+
+    /// Whether the current window wants more of this frame than the cache holds: nothing yet, or
+    /// fewer pixels than the zoom shows.
+    pub fn is_waiting(&self, id: PhotoId, tier: Tier) -> bool {
+        let key = Key { id, tier };
+        self.demand.iter().find(|demand| demand.key == key).is_some_and(|demand| !self.satisfies(demand))
     }
 
     pub fn contains(&self, id: PhotoId, tier: Tier) -> bool {
@@ -581,8 +601,7 @@ impl<V> Pipeline<V> {
         if demand.key.tier == Tier::ExactRaw {
             return true;
         }
-        let best = self.best_edge.get(&demand.key).copied().unwrap_or(entry.edge);
-        entry.edge >= demand.target_edge || entry.edge >= best
+        entry.edge >= demand.target_edge || self.source_edge.get(&demand.key).is_some_and(|all| entry.edge >= *all)
     }
 
     fn touch(&mut self, key: Key) {
@@ -730,7 +749,7 @@ impl<V> Pipeline<V> {
                 let fitted = fit_edge(source.meta.width, source.meta.height, source.meta.orientation, viewport);
                 demand.push(Demand {
                     key: Key { id: current, tier: Tier::Display },
-                    target_edge: if self.focus.zoomed { zoomed_edge(fitted, full, self.focus.zoom) } else { fitted },
+                    target_edge: if self.focus.zoomed { zoom_request(fitted, full, self.focus.zoom) } else { fitted },
                     rank: 1,
                 });
                 demand.push(Demand { key: Key { id: current, tier: Tier::Thumbnail }, target_edge: THUMBNAIL_EDGE, rank: 10 });
@@ -791,7 +810,7 @@ impl<V> Pipeline<V> {
                 let full = source.meta.width.max(source.meta.height);
                 let zoom_prefetch = self.focus.zoom_lock && offset == 1;
                 let fitted = fit_edge(source.meta.width, source.meta.height, source.meta.orientation, viewport);
-                let target_edge = if self.focus.zoomed || zoom_prefetch { zoomed_edge(fitted, full, self.focus.zoom) } else { fitted };
+                let target_edge = if self.focus.zoomed || zoom_prefetch { zoom_request(fitted, full, self.focus.zoom) } else { fitted };
                 demand.push(Demand { key: Key { id, tier: Tier::Display }, target_edge, rank: 1_500 + step_rank });
             }
         }
@@ -1132,6 +1151,9 @@ mod tests {
         assert_eq!(zoomed_edge(1350, 6000, 12.0), 6000);
         assert_eq!(zoomed_edge(3240, 6000, 1.5), 4860);
         assert_eq!(zoomed_edge(3240, 6000, 2.0), 6000, "never beyond the sensor's long edge");
+        assert_eq!(zoom_request(1350, 6000, 1.0), 1350, "fit is not rounded");
+        assert_eq!(zoom_request(1350, 6000, 2.0), 3072, "a zoom asks in whole steps");
+        assert_eq!(zoom_request(1350, 6000, 4.4), 6000);
     }
 
     #[test]
@@ -1282,6 +1304,29 @@ mod tests {
         assert!(pipeline.contains(PhotoId(1), Tier::Display), "the focus window survives a pressure shed");
         assert!(!pipeline.contains(PhotoId(3), Tier::Thumbnail), "everything outside it does not");
         assert_eq!(pipeline.stats().pressure_sheds, 1);
+    }
+
+    /// The regression: a frame was measured against itself, so once a photo was decoded at fit no
+    /// zoom ever asked for its real pixels and 100% showed an enlarged fit.
+    #[test]
+    fn a_zoom_asks_for_more_pixels_than_the_fitted_frame_has() {
+        let mut pipeline = pipeline();
+        pipeline.set_focus(focus_on(1));
+        settle(&mut pipeline, &[0; 8]);
+        assert!(!pipeline.is_waiting(PhotoId(1), Tier::Display), "fit is satisfied");
+        let zoomed = Focus { zoomed: true, zoom: 100.0, ..focus_on(1) };
+        pipeline.set_focus(zoomed.clone());
+        assert!(pipeline.is_waiting(PhotoId(1), Tier::Display));
+        let job = pipeline.next_job().expect("the zoom queues a sharper decode");
+        assert_eq!((job.id, job.tier, job.target_edge), (PhotoId(1), Tier::Display, 6000));
+        // The file turns out to hold less than its header said: that is all there is.
+        assert!(pipeline.complete(&job, vec![0; 8], 5000));
+        assert!(!pipeline.is_waiting(PhotoId(1), Tier::Display), "a source with nothing more settles");
+        pipeline.set_focus(zoomed);
+        while let Some(job) = pipeline.next_job() {
+            assert!(!(job.id == PhotoId(1) && job.tier == Tier::Display), "and is not asked again");
+            pipeline.complete(&job, vec![0; 8], job.target_edge);
+        }
     }
 
     #[test]

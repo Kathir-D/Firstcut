@@ -525,7 +525,8 @@ impl eframe::App for Shell {
         let viewport = Viewport::new(viewport_width, viewport_height);
         let zoomed = self.screen.is_zoomed();
         let pump_began = Instant::now();
-        if self.bank.pump(&mut self.model, viewport, zoomed, self.screen.zoom()) {
+        let zoom = self.screen.zoom();
+        if self.bank.pump(&mut self.model, viewport, zoomed, zoom) {
             ui.ctx().request_repaint();
         }
         // An exact develop is deliberately deferred while the cursor moves. Egui only repaints
@@ -543,7 +544,7 @@ impl eframe::App for Shell {
         #[cfg(target_os = "macos")]
         if let Some(window) = self.mac.as_mut() {
             window.update(ui.ctx(), &mut self.screen, &mut self.model);
-            let chrome = window.chrome(ui.ctx());
+            let chrome = window.chrome();
             self.screen.set_chrome(chrome);
         }
 
@@ -560,6 +561,11 @@ impl eframe::App for Shell {
         };
         let show_began = Instant::now();
         self.screen.show(ui, &mut self.model, &images);
+        // The decodes were queued for the size and zoom of the frame before this one. When this
+        // frame changed them, the next frame must run to ask for the right pixels.
+        if self.screen.viewport_size() != (viewport_width, viewport_height) || self.screen.zoom() != zoom {
+            ui.ctx().request_repaint();
+        }
         let show_ms = show_began.elapsed().as_secs_f64() * 1000.0;
         // `rfd` is the app's dependency, not the UI's: on macOS this is the system's own panel,
         // which also carries the permission for the Documents folder.
@@ -1139,7 +1145,7 @@ impl DecodeBank {
 
     /// Whether sharper pixels for the photo under the cursor are still on their way.
     fn is_loading(&self, id: Option<PhotoId>) -> bool {
-        id.is_some_and(|id| !matches!(self.painted_tier(id), "exact" | "display") && !self.failures.contains_key(&id.0))
+        id.is_some_and(|id| self.painted_tier(id) != "exact" && self.pipeline.is_waiting(id, Tier::Display) && !self.failures.contains_key(&id.0))
     }
 
     /// The best frame under the cursor, in sharpness order: the Exact RAW develop, the full

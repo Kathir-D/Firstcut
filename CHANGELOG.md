@@ -37,6 +37,8 @@ sweep (§4.5) is enforced across the workspace.
   direction of travel, a virtualized filmstrip, one-step jumps to a clicked photo in another
   batch. Cold and full screen, all four test shoots show 900/900 photos sharp on first paint,
   a held 30 Hz tap loses 0 of 600 keys, and key-to-screen p99 is 35 ms.
+- A 100% zoom decodes the pixels it shows. Before, the pipeline compared a frame to the best
+  frame it had made, so the fitted frame answered every zoom and 100% stayed soft.
 - A photo that cannot decode says so, with the reason. The decode cache is sized from the
   machine's RAM. Session data lives in each platform's data folder.
 - Moves and copies never replace or delete another file, and free space is checked per

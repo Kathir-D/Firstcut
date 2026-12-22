@@ -13,7 +13,8 @@ use firstcut_ui::{CullScreen, MenuAction, MenuEntry, MenuItem, WindowChrome};
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem as PlainItem, PredefinedMenuItem, Submenu};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSTitlebarSeparatorStyle, NSToolbar, NSWindowToolbarStyle};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSApplication, NSTitlebarSeparatorStyle, NSToolbar, NSWindow, NSWindowStyleMask, NSWindowToolbarStyle};
 
 /// The room the close, minimise and zoom buttons take at the left of the toolbar.
 const WINDOW_BUTTONS: f32 = 78.0;
@@ -33,12 +34,23 @@ struct Line {
     keys: Option<KeyChord>,
 }
 
+/// Which title bar the window has now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TitleBar {
+    /// The window does not exist yet, or refused: an ordinary title bar.
+    System,
+    /// The window buttons sit in the app's own toolbar.
+    Unified,
+    /// Full screen: no window buttons, and no native toolbar, which would cover the app's own.
+    FullScreen,
+}
+
 pub struct MacWindow {
     /// The menu bar must outlive the window; dropping it empties the bar.
     _bar: Menu,
     lines: Vec<Line>,
     clicks: mpsc::Receiver<usize>,
-    unified: bool,
+    title_bar: TitleBar,
 }
 
 impl MacWindow {
@@ -58,7 +70,7 @@ impl MacWindow {
         match build(screen, model, &mut lines) {
             Ok(bar) => {
                 bar.init_for_nsapp();
-                Some(Self { _bar: bar, lines, clicks, unified: unify_title_bar() })
+                Some(Self { _bar: bar, lines, clicks, title_bar: set_title_bar(TitleBar::System) })
             }
             Err(err) => {
                 eprintln!("firstcut: the menu bar could not be built: {err}");
@@ -68,14 +80,14 @@ impl MacWindow {
     }
 
     /// What the screen must know about the window this frame.
-    pub fn chrome(&mut self, ctx: &egui::Context) -> WindowChrome {
-        if !self.unified {
-            self.unified = unify_title_bar();
-        }
-        // Full screen hides the window buttons, so the toolbar gets their room back.
-        let full_screen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-        let inset = if full_screen { 0.0 } else { WINDOW_BUTTONS };
-        WindowChrome { native_menus: true, title_inset: self.unified.then_some(inset) }
+    pub fn chrome(&mut self) -> WindowChrome {
+        self.title_bar = set_title_bar(self.title_bar);
+        let title_inset = match self.title_bar {
+            TitleBar::System => None,
+            TitleBar::Unified => Some(WINDOW_BUTTONS),
+            TitleBar::FullScreen => Some(0.0),
+        };
+        WindowChrome { native_menus: true, title_inset }
     }
 
     /// Runs the clicked items, then brings the menus up to date with the model.
@@ -272,16 +284,27 @@ fn accelerator(chord: &KeyChord) -> Option<Accelerator> {
     Some(Accelerator::new(modifiers, code))
 }
 
-/// Gives the window an empty unified toolbar. AppKit then makes the title bar as tall as the
-/// app's own toolbar and centres the window buttons in it. False until the window exists.
-fn unify_title_bar() -> bool {
-    let Some(main_thread) = MainThreadMarker::new() else { return false };
-    let Some(window) = NSApplication::sharedApplication(main_thread).windows().firstObject() else { return false };
-    let toolbar = NSToolbar::new(main_thread);
-    window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
-    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
-    window.setToolbar(Some(&toolbar));
-    true
+fn window(main_thread: MainThreadMarker) -> Option<Retained<NSWindow>> {
+    NSApplication::sharedApplication(main_thread).windows().firstObject()
+}
+
+/// Brings the title bar in line with full screen, and returns what it is now. An empty unified
+/// toolbar makes AppKit draw the title bar as tall as the app's own toolbar, with the window
+/// buttons centred in it.
+fn set_title_bar(now: TitleBar) -> TitleBar {
+    let Some(main_thread) = MainThreadMarker::new() else { return now };
+    let Some(window) = window(main_thread) else { return now };
+    let wanted = if window.styleMask().contains(NSWindowStyleMask::FullScreen) { TitleBar::FullScreen } else { TitleBar::Unified };
+    if wanted != now {
+        if wanted == TitleBar::FullScreen {
+            window.setToolbar(None);
+        } else {
+            window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+            window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+            window.setToolbar(Some(&NSToolbar::new(main_thread)));
+        }
+    }
+    wanted
 }
 
 #[cfg(test)]

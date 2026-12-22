@@ -649,7 +649,8 @@ impl CullScreen {
                         _ => format!("{:.1}×", self.zoom),
                     };
                     place(bar, &text, theme::TEXT, "zoom");
-                } else if self.still_loading(bar.ctx(), images, Some(photo.meta.id)) {
+                }
+                if self.still_loading(bar.ctx(), images, Some(photo.meta.id)) {
                     place(bar, "Loading full detail…", theme::SECONDARY, "loading");
                 }
             }
