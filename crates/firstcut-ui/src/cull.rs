@@ -21,10 +21,13 @@ use firstcut_types::{PhotoId, RatingMode};
 use serde_json::{Value as Json, json};
 
 use crate::FrameImages;
+use crate::batches::{GoToBatch, Overview};
 use crate::finish_sheet::FinishSheet;
+use crate::first_open::FirstOpen;
 use crate::input::{chord_from_event, repeatable};
 use crate::marks::{self, marks, rating_summary, tier_line};
-use crate::menu::MenuAction;
+use crate::menu::{MenuAction, recent_detail, twin_place};
+use crate::open_path::OpenPath;
 use crate::photos::{Textures, file_name_of};
 use crate::settings_screen::SettingsScreen;
 use crate::theme::{self, Emphasis, icon};
@@ -37,6 +40,8 @@ pub(crate) enum ScreenView {
     Grid,
     /// Two, three or four frames of the current batch.
     Compare(usize),
+    /// Every batch of the shoot, one frame for each.
+    Batches,
 }
 
 /// A question only the operating system's own panel can answer. The app shows the panel and
@@ -48,9 +53,12 @@ pub enum PickRequest {
     /// Where the kept photos of this Finish go: a folder, or the list file.
     FinishFolder,
     FinishList,
-    /// The same two for the defaults in Settings.
+    /// Where the photos that are not kept go.
+    UnkeptFolder,
+    /// The same three for the defaults in Settings.
     DefaultFinishFolder,
     DefaultFinishList,
+    DefaultUnkeptFolder,
     KeymapImport,
     KeymapExport,
 }
@@ -96,11 +104,10 @@ pub struct CullScreen {
     pub(crate) af_overlay: Option<bool>,
     /// The clipping overlay's session toggle (J), off by default like v1.
     pub(crate) clipping_overlay: bool,
-    /// File → Open Path…, and whether its field has been given focus since it opened: typing
-    /// must work without a click, and the focus is asked for once so a click elsewhere stands.
-    path_dialog: bool,
-    path_dialog_focused: bool,
-    open_path: String,
+    pub(crate) overview: Overview,
+    go_to_batch: GoToBatch,
+    first_open: FirstOpen,
+    open_path: OpenPath,
     /// The app owns opening, so the screen only leaves a request behind.
     open_request: Option<PathBuf>,
     pick_request: Option<PickRequest>,
@@ -152,9 +159,10 @@ impl CullScreen {
             grid_size: 240.0,
             af_overlay: None,
             clipping_overlay: false,
-            path_dialog: false,
-            path_dialog_focused: false,
-            open_path: String::new(),
+            overview: Overview::default(),
+            go_to_batch: GoToBatch::default(),
+            first_open: FirstOpen::default(),
+            open_path: OpenPath::default(),
             open_request: None,
             pick_request: None,
             shortcut_sheet: false,
@@ -216,9 +224,11 @@ impl CullScreen {
         let text = path.to_string_lossy().into_owned();
         match request {
             PickRequest::OpenFolder => {
-                self.path_dialog = false;
+                self.open_path.visible = false;
                 self.open_request = Some(path);
             }
+            PickRequest::UnkeptFolder => FinishSheet::set_unkept_folder(model, &text),
+            PickRequest::DefaultUnkeptFolder => SettingsScreen::set_unkept_folder(model, &text),
             PickRequest::FinishFolder | PickRequest::FinishList => FinishSheet::set_destination(model, &text),
             PickRequest::DefaultFinishFolder | PickRequest::DefaultFinishList => SettingsScreen::set_destination(model, &text),
             PickRequest::KeymapImport => self.settings.import_keymap(model, &path),
@@ -243,7 +253,9 @@ impl CullScreen {
     /// Something modal is up. Keys and menus do nothing behind it.
     pub fn dialog_open(&self, model: &Model) -> bool {
         self.settings.visible
-            || self.path_dialog
+            || self.open_path.visible
+            || self.go_to_batch.visible
+            || model.setup_pending()
             || self.reject_dialog
             || self.shortcut_sheet
             || !self.bundle_choices.is_empty()
@@ -304,7 +316,13 @@ impl CullScreen {
             Phase::Loading | Phase::Culling => self.culling(ui, model, images),
         }
 
-        self.path_window(&ctx);
+        if let Some(folder) = self.open_path.show(&ctx) {
+            self.open_request = Some(folder);
+        }
+        if let Some(index) = self.go_to_batch.show(&ctx, model) {
+            self.enter_batch(model, index);
+        }
+        self.first_open.show(&ctx, model);
         self.bundle_window(&ctx);
         self.reject_window(&ctx, model);
         if self.shortcut_sheet && shortcuts::sheet(&ctx, model) {
@@ -338,9 +356,11 @@ impl CullScreen {
             self.reject_dialog = false;
         } else if !self.bundle_choices.is_empty() {
             self.bundle_choices.clear();
-        } else if self.path_dialog {
-            self.path_dialog = false;
-        } else {
+        } else if self.go_to_batch.visible {
+            self.go_to_batch.visible = false;
+        } else if self.open_path.visible {
+            self.open_path.visible = false;
+        } else if !model.setup_pending() {
             self.set_view(ScreenView::Loupe);
         }
     }
@@ -383,7 +403,8 @@ impl CullScreen {
                 let _ = dispatch(model, command, params);
             }
             MenuAction::Compare(count) => self.set_view(ScreenView::Compare(*count)),
-            MenuAction::OpenPath => self.path_dialog = true,
+            MenuAction::OpenPath => self.open_path.visible = true,
+            MenuAction::OpenRecent(folder) => self.open_request = Some(folder.clone()),
             MenuAction::Shortcuts => self.shortcut_sheet = true,
             MenuAction::Quit => {}
         }
@@ -393,12 +414,17 @@ impl CullScreen {
     /// registry; the view commands are the screen's own state.
     fn perform(&mut self, ctx: &egui::Context, model: &mut Model, command: &str, argument: Option<i64>) {
         let culling = model.phase() != Phase::Welcome;
+        if self.view == ScreenView::Batches && self.overview_command(model, command) {
+            return;
+        }
         match command {
             "view.loupe" => self.set_view(ScreenView::Loupe),
             "view.grid" if culling => {
                 self.set_view(if self.view == ScreenView::Grid { ScreenView::Loupe } else { ScreenView::Grid });
             }
             "view.compare" if culling => self.cycle_compare(model, argument),
+            "view.batches" if model.phase() == Phase::Culling && !model.batches().is_empty() => self.toggle_overview(model),
+            "batch.goto" if model.can_act() && model.batches().len() > 1 => self.go_to_batch.open(),
             "panel.info" if culling => self.info_visible = !self.info_visible,
             "overlay.clipping" => self.clipping_overlay = !self.clipping_overlay,
             "overlay.af" => self.af_overlay = Some(!self.af_visible(model)),
@@ -406,7 +432,7 @@ impl CullScreen {
             "zoom.toggle" => {
                 if self.is_zoomed() {
                     self.fit();
-                } else if self.view != ScreenView::Grid {
+                } else if !matches!(self.view, ScreenView::Grid | ScreenView::Batches) {
                     self.zoom_to_native = true;
                 }
             }
@@ -437,7 +463,10 @@ impl CullScreen {
                     let _ = dispatch(model, command, &json!({ "stars": stars }));
                 }
             }
-            "view.grid" | "view.compare" | "panel.info" => {}
+            "file.close" if culling => {
+                let _ = dispatch(model, command, &Json::Null);
+            }
+            "view.grid" | "view.compare" | "view.batches" | "batch.goto" | "panel.info" | "file.close" => {}
             command => {
                 let _ = dispatch(model, command, &Json::Null);
             }
@@ -465,9 +494,20 @@ impl CullScreen {
             self.hud_visible = model.viewer_settings().hud_visible;
             self.hud_initialized = true;
         }
+        // A folder that is still loading has no batches to show.
+        if self.view == ScreenView::Batches && model.phase() == Phase::Loading {
+            self.set_view(ScreenView::Loupe);
+        }
+        let overview = self.view == ScreenView::Batches;
+        if !overview {
+            self.overview.covers.clear();
+        }
         self.toolbar(ui, model);
-        self.filmstrip(ui, model, images);
-        if self.info_visible {
+        // The strip and the inspector are about one photo; the overview is about the shoot.
+        if !overview {
+            self.filmstrip(ui, model, images);
+        }
+        if self.info_visible && !overview {
             self.info_panel(ui, model, images.histogram);
         }
         self.status_line(ui, model, images);
@@ -475,6 +515,7 @@ impl CullScreen {
             ScreenView::Loupe => self.loupe(ui, model, images),
             ScreenView::Grid => self.grid(ui, model, images),
             ScreenView::Compare(count) => self.compare(ui, model, images, count),
+            ScreenView::Batches => self.batches(ui, model, images),
         }
     }
 
@@ -500,6 +541,7 @@ impl CullScreen {
             model.keymap().primary_chord(command, argument, mode).map(|chord| theme::chord_text(&ctx, &chord))
         };
         let ready = model.can_act() && !model.batches().is_empty();
+        let overview = self.view == ScreenView::Batches;
         let mut run: Option<(&'static str, Option<i64>)> = None;
         let mut new_mode = None;
         let mut new_view = None;
@@ -519,8 +561,15 @@ impl CullScreen {
                 if finish.on_hover_text(hint).clicked() {
                     run = Some(("cull.finish", None));
                 }
-                if theme::icon_button(row, icon::INSPECTOR, "Info", key(model, "panel.info", None).as_deref(), Some(self.info_visible), true)
-                    .clicked()
+                if theme::icon_button(
+                    row,
+                    icon::INSPECTOR,
+                    "Info",
+                    key(model, "panel.info", None).as_deref(),
+                    Some(self.info_visible && !overview),
+                    !overview,
+                )
+                .clicked()
                 {
                     run = Some(("panel.info", None));
                 }
@@ -528,16 +577,22 @@ impl CullScreen {
                     ("Loupe", Some(icon::LOUPE), key(model, "view.loupe", None)),
                     ("Grid", Some(icon::GRID), key(model, "view.grid", None)),
                     ("Compare", Some(icon::COMPARE), key(model, "view.compare", Some(2))),
+                    ("Batches", Some(icon::BATCHES), key(model, "view.batches", None)),
                 ];
                 let selected = match self.view {
                     ScreenView::Loupe => 0,
                     ScreenView::Grid => 1,
                     ScreenView::Compare(_) => 2,
+                    ScreenView::Batches => 3,
                 };
                 if let Some(index) = theme::segments(row, &choices, Some(selected))
                     && index != selected
                 {
-                    new_view = Some([ScreenView::Loupe, ScreenView::Grid, ScreenView::Compare(2)].get(index).copied().unwrap_or(ScreenView::Loupe));
+                    if index == 3 {
+                        run = Some(("view.batches", None));
+                    } else {
+                        new_view = [ScreenView::Loupe, ScreenView::Grid, ScreenView::Compare(2)].get(index).copied();
+                    }
                 }
                 // A narrow window drops the mode switch first; the Photo menu has it too.
                 if inner.width() > 720.0
@@ -551,6 +606,10 @@ impl CullScreen {
             let left = Rect::from_min_max(pos2(left_edge, inner.top()), pos2(right.response.rect.left() - 16.0, inner.bottom()));
             bar.scope_builder(UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |row| {
                 row.spacing_mut().item_spacing.x = 2.0;
+                if theme::icon_button(row, icon::FOLDER, "Open folder", key(model, "file.open", None).as_deref(), None, true).clicked() {
+                    run = Some(("file.open", None));
+                }
+                row.add_space(6.0);
                 let (index, count) = (model.current_batch_index(), model.batches().len());
                 if theme::icon_button(row, icon::PREVIOUS, "Previous batch", key(model, "batch.previous", None).as_deref(), None, ready && index > 0)
                     .clicked()
@@ -600,6 +659,10 @@ impl CullScreen {
         egui::Panel::bottom("status").exact_size(STATUS_HEIGHT).resizable(false).show_separator_line(false).frame(frame).show(ui, |bar| {
             let area = bar.max_rect().shrink2(vec2(16.0, 0.0));
             let y = area.center().y;
+            if self.view == ScreenView::Batches {
+                self.overview_status(bar, area, model);
+                return;
+            }
             let Some(photo) = model.current_photo() else { return };
             let settings = model.settings();
 
@@ -650,6 +713,10 @@ impl CullScreen {
                     };
                     place(bar, &text, theme::TEXT, "zoom");
                 }
+                // Developing the RAW data replaces the preview, so the note would be wrong.
+                if inspector::low_res_preview(photo).is_some() && !model.viewer_settings().exact_raw {
+                    place(bar, "Low-res preview", theme::SECONDARY, "low-res");
+                }
                 if self.still_loading(bar.ctx(), images, Some(photo.meta.id)) {
                     place(bar, "Loading full detail…", theme::SECONDARY, "loading");
                 }
@@ -675,11 +742,28 @@ impl CullScreen {
         });
     }
 
+    /// The status line of the overview: how far the shoot is.
+    fn overview_status(&self, bar: &Ui, area: Rect, model: &Model) {
+        let opened = model.batches().iter().filter(|batch| batch.visited).count();
+        let left = format!("{} of {} opened", theme::number(opened), theme::plural(model.batches().len(), "batch"));
+        let font = theme::regular(theme::BODY);
+        let rect = bar.painter().text(area.left_center(), Align2::LEFT_CENTER, &left, font.clone(), theme::TEXT);
+        name_text(bar, rect, "opened", &left);
+        if self.hud_visible {
+            let counts = tier_line(&model.counts_by_tier());
+            let rect = bar.painter().text(area.right_center(), Align2::RIGHT_CENTER, &counts, font, theme::SECONDARY);
+            name_text(bar, rect, "counts", &counts);
+        }
+    }
+
     // ---- welcome ------------------------------------------------------------------------------
 
     /// Recent shoots come from the session databases; choosing one leaves an open request for the
     /// app, exactly like the system panel, and the database restores the cursor.
     fn welcome(&mut self, ui: &mut Ui, model: &Model) {
+        // The next folder starts in the loupe, whatever the last one was left in.
+        self.set_view(ScreenView::Loupe);
+        self.overview.covers.clear();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::FIELD)).show(ui, |panel| {
             let area = panel.max_rect();
             self.title_band(panel, Rect::from_min_size(area.min, vec2(area.width(), 52.0)));
@@ -702,6 +786,10 @@ impl CullScreen {
                     if let Some(chord) = model.keymap().primary_chord("file.open", None, model.settings().rating_mode) {
                         row.label(theme::secondary(theme::chord_text(row.ctx(), &chord)));
                     }
+                    row.add_space(8.0);
+                    if theme::button(row, "Open Path…", Emphasis::Plain, true).clicked() {
+                        self.open_path.visible = true;
+                    }
                 });
                 if recents.is_empty() {
                     return;
@@ -711,11 +799,11 @@ impl CullScreen {
                 egui::ScrollArea::vertical().auto_shrink([false, true]).show(column, |list| {
                     list.spacing_mut().item_spacing.y = 0.0;
                     for shoot in recents {
-                        // Two shoots with one name are told apart by the folder around them.
-                        let twin = recents.iter().filter(|other| other.name == shoot.name).count() > 1;
-                        let place = shoot.folder.parent().and_then(Path::file_name).filter(|_| twin).map(|name| name.to_string_lossy().into_owned());
-                        let count = theme::plural(shoot.photo_count as usize, "photo");
-                        if recent_row(list, &shoot.name, place.as_deref(), &count).on_hover_text(shoot.folder.display().to_string()).clicked() {
+                        let place = twin_place(&shoot.folder, &shoot.name, model);
+                        if list_row(list, RECENT_ROW, &shoot.name, place.as_deref(), &recent_detail(shoot))
+                            .on_hover_text(shoot.folder.display().to_string())
+                            .clicked()
+                        {
                             self.open_request = Some(shoot.folder.clone());
                         }
                     }
@@ -725,33 +813,6 @@ impl CullScreen {
     }
 
     // ---- dialogs ------------------------------------------------------------------------------
-
-    /// File → Open Path…: a typed or pasted path, for a folder the system panel is slow to reach.
-    fn path_window(&mut self, ctx: &egui::Context) {
-        if !self.path_dialog {
-            self.path_dialog_focused = false;
-            return;
-        }
-        let (submit, cancel) = theme::dialog(ctx, "open-path", 460.0, "Open a folder by its path", |ui| {
-            let edit = theme::text_field(ui, "Folder path", &mut self.open_path, "/Volumes/Card/DCIM/100CANON", f32::INFINITY);
-            if !self.path_dialog_focused {
-                edit.request_focus();
-                self.path_dialog_focused = true;
-            }
-            let entered = edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-            theme::dialog_buttons(ui, |row| {
-                let open = theme::button(row, "Open", Emphasis::Default, !self.open_path.trim().is_empty()).clicked();
-                let cancel = theme::button(row, "Cancel", Emphasis::Plain, true).clicked();
-                (open || entered || theme::return_pressed(ctx), cancel)
-            })
-        });
-        if submit && !self.open_path.trim().is_empty() {
-            self.open_request = Some(PathBuf::from(self.open_path.trim()));
-            self.path_dialog = false;
-        } else if cancel {
-            self.path_dialog = false;
-        }
-    }
 
     /// A camera card can hold several rolls. Culling one shoot is the unit the session and
     /// Finish understand, so the card root asks which roll instead of opening an album of
@@ -769,7 +830,7 @@ impl CullScreen {
                 for path in &self.bundle_choices {
                     let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
                     let parent = path.parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                    if recent_row(list, &name, None, &parent).clicked() {
+                    if list_row(list, RECENT_ROW, &name, None, &parent).clicked() {
                         chosen = Some(path.clone());
                     }
                 }
@@ -830,8 +891,8 @@ const RECENT_ROW: f32 = 36.0;
 
 /// One line of a list the user picks from: the name, an optional place after it, and a detail on
 /// the right.
-fn recent_row(ui: &mut Ui, name: &str, place: Option<&str>, detail: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), RECENT_ROW), Sense::click());
+pub(crate) fn list_row(ui: &mut Ui, height: f32, name: &str, place: Option<&str>, detail: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     // The row's text lines up with the column; its hover plate reaches a little outside.
     let plate = rect.expand2(vec2(8.0, 0.0));
     if response.hovered() || response.has_focus() {
@@ -844,7 +905,7 @@ fn recent_row(ui: &mut Ui, name: &str, place: Option<&str>, detail: &str) -> egu
     if let Some(place) = place {
         text.text(pos2(used.right() + 8.0, y), Align2::LEFT_CENTER, format!("in {place}"), theme::regular(theme::BODY), theme::SECONDARY);
     }
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{name}, {detail}")));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, if detail.is_empty() { name.to_string() } else { format!("{name}, {detail}") }));
     response
 }
 

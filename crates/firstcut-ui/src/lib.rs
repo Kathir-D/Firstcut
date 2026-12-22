@@ -11,12 +11,15 @@ use std::sync::Arc;
 
 use firstcut_types::{Histogram, PhotoId};
 
+mod batches;
 mod cull;
 mod finish_sheet;
+mod first_open;
 mod input;
 mod inspector;
 mod marks;
 mod menu;
+mod open_path;
 mod photos;
 mod settings_screen;
 mod shortcuts;

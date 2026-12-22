@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use firstcut_batching::batch::visual::VisualSig;
 use firstcut_batching::batch::{Batch, BatchId, batch_id};
-use firstcut_catalog::recents::RecentShoot;
+pub use firstcut_catalog::recents::RecentShoot;
 use firstcut_meta::meta::PhotoMeta;
 use firstcut_types::{BatchingMode, ColorLabel, Flag, PhotoId, Rating, RatingMode, Tier};
 

@@ -16,7 +16,7 @@ use std::path::Path;
 use egui::{Align, Label, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
 use firstcut_engine::finish::{
     FileOpKind, FinishOptions, FinishPlan, FinishReport, FinishStage, FinishSummary, KeptAction, TYPED_CONFIRMATION, UnkeptAction, kept_needs_path,
-    unkept_needs_path,
+    resolve_destination, unkept_needs_path,
 };
 use firstcut_engine::model::Model;
 use firstcut_engine::registry::dispatch;
@@ -63,6 +63,11 @@ impl FinishSheet {
         let _ = dispatch(model, "finish.kept", &json!({ "action": action, "path": path }));
     }
 
+    /// The same for the photos that are not kept.
+    pub(crate) fn set_unkept_folder(model: &mut Model, path: &str) {
+        let _ = dispatch(model, "finish.unkept", &json!({ "action": UnkeptKind::Subfolder.id(), "folder": path }));
+    }
+
     pub(crate) fn show(&mut self, ctx: &egui::Context, model: &mut Model) -> Option<PickRequest> {
         if !model.finish_stage().is_visible() {
             self.last_stage = None;
@@ -85,7 +90,7 @@ impl FinishSheet {
             FinishStage::Hidden => {}
             FinishStage::Confirm => confirm_step(ui, enter, &mut asked),
             FinishStage::Summary(summary) => summary_step(ui, summary, enter, &mut asked),
-            FinishStage::Options { summary, options } => options_step(ui, summary, options, enter, &mut asked),
+            FinishStage::Options { summary, options } => options_step(ui, summary, options, model.folder(), enter, &mut asked),
             FinishStage::DryRun { summary, plan, requires_typed_confirmation, .. } => {
                 let typed = requires_typed_confirmation.then_some(&mut self.typed);
                 check_step(ui, summary, plan, model.folder(), typed, enter, &mut asked);
@@ -191,17 +196,18 @@ fn count_row(ui: &mut Ui, name: &str, count: usize, indent: f32) {
     line.with_layout(Layout::right_to_left(Align::Center), |line| line.label(style(theme::number(count))));
 }
 
-fn options_step(ui: &mut Ui, summary: &FinishSummary, options: &FinishOptions, enter: bool, asked: &mut Asked) {
+fn options_step(ui: &mut Ui, summary: &FinishSummary, options: &FinishOptions, shoot: Option<&Path>, enter: bool, asked: &mut Asked) {
     let mut unkept = unkept_kind_of(&options.unkept);
     let mut folder = unkept_folder(&options.unkept);
     let mut kept = kept_kind_of(&options.kept);
     let mut path = kept_path(&options.kept);
 
     ui.add_space(4.0);
-    let (kept_changed, pick) = kept_row(ui, &plural(summary.kept_count(), "kept photo"), &mut kept, &mut path, false);
-    asked.pick = pick;
+    let (kept_changed, pick) = kept_row(ui, &plural(summary.kept_count(), "kept photo"), &mut kept, &mut path, shoot);
     ui.add_space(4.0);
-    let unkept_changed = unkept_row(ui, &format!("{} not kept", theme::number(summary.unkept_count())), &mut unkept, &mut folder);
+    let (unkept_changed, unkept_pick) =
+        unkept_row(ui, &format!("{} not kept", theme::number(summary.unkept_count())), &mut unkept, &mut folder, shoot);
+    asked.pick = pick.or(unkept_pick);
     if unkept_changed {
         asked.commands.push(("finish.unkept", json!({ "action": unkept.id(), "folder": folder })));
     }
@@ -225,17 +231,26 @@ fn options_step(ui: &mut Ui, summary: &FinishSummary, options: &FinishOptions, e
 const CHOICE_WIDTH: f32 = 230.0;
 
 /// What happens to the photos that are not kept, with the field the choice needs.
-pub(crate) fn unkept_row(ui: &mut Ui, label: &str, kind: &mut UnkeptKind, folder: &mut String) -> bool {
+/// `shoot` is the folder a name without a path is taken from; Settings has none yet.
+pub(crate) fn unkept_row(ui: &mut Ui, label: &str, kind: &mut UnkeptKind, folder: &mut String, shoot: Option<&Path>) -> (bool, Option<PickRequest>) {
     theme::form_row(ui, label, |cell| {
+        let mut pick = None;
         let mut changed = theme::choice(cell, "Not kept", CHOICE_WIDTH, kind, &UnkeptKind::ALL.map(|kind| (kind, kind.title())));
         match kind {
             UnkeptKind::MarkRejected => {
                 cell.add(Label::new(theme::secondary("Writes a reject into each sidecar (.xmp) file.")).wrap());
             }
             UnkeptKind::Subfolder => {
-                changed |= theme::text_field(cell, "Subfolder", folder, "_Not kept", CHOICE_WIDTH).changed();
+                cell.horizontal(|row| {
+                    changed |= theme::text_field(row, "Subfolder", folder, "_Not kept", CHOICE_WIDTH - 16.0).changed();
+                    if button(row, "Choose…", Emphasis::Plain, true).clicked() {
+                        pick = Some(if shoot.is_some() { PickRequest::UnkeptFolder } else { PickRequest::DefaultUnkeptFolder });
+                    }
+                });
                 if folder.trim().is_empty() {
                     cell.label(theme::note("Give the subfolder a name.", theme::RED));
+                } else {
+                    resolved_line(cell, shoot, folder);
                 }
             }
             UnkeptKind::Delete => {
@@ -243,12 +258,22 @@ pub(crate) fn unkept_row(ui: &mut Ui, label: &str, kind: &mut UnkeptKind, folder
             }
             UnkeptKind::Trash | UnkeptKind::Nothing => {}
         }
-        changed
+        (changed, pick)
     })
 }
 
+/// The whole path a folder field stands for, before anything is written to it.
+fn resolved_line(cell: &mut Ui, shoot: Option<&Path>, typed: &str) {
+    let line = match shoot.map(|shoot| resolve_destination(shoot, typed)) {
+        None => theme::secondary("A name without a path goes into the shoot folder."),
+        Some(Ok(path)) => theme::secondary(path.display().to_string()),
+        Some(Err(_)) => theme::note("A path cannot contain “..”.", theme::RED),
+    };
+    cell.add(Label::new(line).wrap());
+}
+
 /// What happens to the kept photos, with the destination the choice needs.
-pub(crate) fn kept_row(ui: &mut Ui, label: &str, kind: &mut KeptKind, path: &mut String, defaults: bool) -> (bool, Option<PickRequest>) {
+pub(crate) fn kept_row(ui: &mut Ui, label: &str, kind: &mut KeptKind, path: &mut String, shoot: Option<&Path>) -> (bool, Option<PickRequest>) {
     theme::form_row(ui, label, |cell| {
         let mut pick = None;
         let mut changed = theme::choice(cell, "Kept", CHOICE_WIDTH, kind, &KeptKind::ALL.map(|kind| (kind, kind.title())));
@@ -258,19 +283,19 @@ pub(crate) fn kept_row(ui: &mut Ui, label: &str, kind: &mut KeptKind, path: &mut
                 let (name, hint) = if list { ("List file", "kept.txt") } else { ("Destination", "Folder") };
                 changed |= theme::text_field(row, name, path, hint, CHOICE_WIDTH - 16.0).changed();
                 if button(row, "Choose…", Emphasis::Plain, true).clicked() {
-                    pick = Some(match (list, defaults) {
-                        (false, false) => PickRequest::FinishFolder,
-                        (true, false) => PickRequest::FinishList,
-                        (false, true) => PickRequest::DefaultFinishFolder,
-                        (true, true) => PickRequest::DefaultFinishList,
+                    pick = Some(match (list, shoot.is_some()) {
+                        (false, true) => PickRequest::FinishFolder,
+                        (true, true) => PickRequest::FinishList,
+                        (false, false) => PickRequest::DefaultFinishFolder,
+                        (true, false) => PickRequest::DefaultFinishList,
                     });
                 }
             });
-            if path.trim().is_empty() && !defaults {
+            if path.trim().is_empty() && shoot.is_some() {
                 let text = if list { "Give the list a file name." } else { "Give the destination folder." };
                 cell.label(theme::note(text, theme::RED));
             } else {
-                cell.label(theme::secondary("A name without a path goes into the shoot folder."));
+                resolved_line(cell, shoot, path);
             }
         }
         (changed, pick)

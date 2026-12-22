@@ -96,6 +96,8 @@ pub(crate) mod icon {
     pub(crate) const INSPECTOR: char = '\u{e431}';
     pub(crate) const GRID: char = '\u{e4ff}';
     pub(crate) const COMPARE: char = '\u{e098}';
+    pub(crate) const BATCHES: char = '\u{e4d2}';
+    pub(crate) const FOLDER: char = '\u{e247}';
     pub(crate) const LOUPE: char = '\u{e0f6}';
     pub(crate) const WARNING: char = '\u{e193}';
     pub(crate) const KEYBOARD: char = '\u{e284}';
@@ -301,6 +303,11 @@ pub(crate) fn segments(ui: &mut Ui, choices: &[(&str, Option<char>, Option<Strin
     segments_of(ui, choices, selected, 28.0, BODY, RAISED)
 }
 
+/// The same control in a form or a dialog, whose field is as light as the toolbar's track.
+pub(crate) fn form_segments(ui: &mut Ui, choices: &[(&str, Option<char>, Option<String>)], selected: usize) -> Option<usize> {
+    segments_of(ui, choices, Some(selected), 28.0, BODY, FIELD)
+}
+
 /// The same control for the inspector, where the row is 12-point text.
 pub(crate) fn small_segments(ui: &mut Ui, choices: &[(&str, Option<char>, Option<String>)], selected: Option<usize>) -> Option<usize> {
     segments_of(ui, choices, selected, 22.0, SMALL, FIELD)
@@ -424,9 +431,14 @@ pub(crate) fn choice<T: Copy + PartialEq>(ui: &mut Ui, name: &str, width: f32, v
 
 /// One row of a form: the label right-aligned in its column, the control after it.
 pub(crate) fn form_row<R>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui) -> R) -> R {
+    form_row_with(ui, FORM_LABEL, label, control)
+}
+
+/// `form_row` for a small dialog, where the full label column would leave a hole at the left.
+pub(crate) fn form_row_with<R>(ui: &mut Ui, label_width: f32, label: &str, control: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal_top(|row| {
-        row.allocate_ui_with_layout(vec2(FORM_LABEL, 26.0), Layout::right_to_left(Align::Center), |cell| {
-            cell.set_min_width(FORM_LABEL);
+        row.allocate_ui_with_layout(vec2(label_width, 26.0), Layout::right_to_left(Align::Center), |cell| {
+            cell.set_min_width(label_width);
             if !label.is_empty() {
                 cell.label(body(label));
             }

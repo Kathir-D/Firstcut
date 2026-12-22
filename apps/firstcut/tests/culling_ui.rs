@@ -18,7 +18,7 @@ use std::sync::Arc;
 use eframe::egui;
 use egui_kittest::kittest::Queryable;
 use firstcut_engine::model::Model;
-use firstcut_types::Histogram;
+use firstcut_types::{BatchingMode, Histogram, RatingMode};
 use firstcut_ui::{CullScreen, FrameImages, PickRequest};
 
 /// Three synthetic CR3s 10 ms apart (one burst, so one batch) in a scratch shoot, opened.
@@ -35,6 +35,7 @@ fn shoot() -> (tempfile::TempDir, tempfile::TempDir, Model) {
     }
     let mut model = Model::new();
     model.open_folder_in(&folder, sessions.path()).unwrap_or_else(|err| panic!("the test shoot opens: {err}"));
+    model.set_up_folder(BatchingMode::Plays, RatingMode::Stars).unwrap();
     (sessions, root, model)
 }
 
@@ -206,12 +207,13 @@ fn the_open_folder_dialog_takes_a_path() {
     harness.get_by_label("Open Path…").click();
     harness.run();
     harness.snapshot("open-folder-dialog");
+    let card = tempfile::tempdir().unwrap();
     // The field has focus: type, Return opens, with no click in between.
-    harness.event(egui::Event::Text("/Volumes/CARD/DCIM".to_string()));
+    harness.event(egui::Event::Text(card.path().display().to_string()));
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
-    assert_eq!(screen.borrow_mut().take_open_request(), Some(std::path::PathBuf::from("/Volumes/CARD/DCIM")), "typing reached the field");
+    assert_eq!(screen.borrow_mut().take_open_request(), Some(card.path().to_path_buf()), "typing reached the field");
 }
 
 /// The Welcome screen lists the shoots the sessions directory already knows and leaves an open
@@ -311,7 +313,22 @@ fn the_finish_sheet_moves_the_shoot_and_undoes_it() {
     harness.get_by_label("Continue").click();
     harness.run();
     assert_eq!(state.borrow().finish_stage().name(), "options");
-    harness.snapshot("finish-options");
+    // The line under the field shows the whole path, which is a new temporary one in each run. The
+    // picture has a fixed one.
+    let resolved = folder.join("_Not kept");
+    assert!(harness.query_by_label(&resolved.display().to_string()).is_some(), "the resolved path is shown");
+    #[cfg(not(windows))]
+    {
+        let aim = |folder: &str| {
+            let args = serde_json::json!({ "action": "subfolder", "folder": folder });
+            firstcut_engine::registry::dispatch(&mut state.borrow_mut(), "finish.unkept", &args).unwrap();
+        };
+        aim("/Volumes/Photos/Not kept");
+        harness.run();
+        harness.snapshot("finish-options");
+        aim("_Not kept");
+        harness.run();
+    }
 
     harness.get_by_label("Preview").click();
     harness.run();
@@ -412,6 +429,7 @@ fn a_background_finish_reaches_its_report_and_the_summary_offers_the_undo() {
     harness.get_by_label("Undo Last Finish").click();
     settle(&mut harness);
     assert_eq!(state.borrow().photos().len(), 3, "every photo is back");
+    assert_eq!(state.borrow().batches().len(), 1, "and back in the batch it left");
     assert!(!folder.join("_Not kept").exists());
 }
 
@@ -647,6 +665,7 @@ fn the_filmstrip_follows_the_cursor_and_draws_only_visible_cells() {
     }
     let mut model = Model::new();
     model.open_folder_in(&folder, sessions.path()).unwrap();
+    model.set_up_folder(BatchingMode::Plays, RatingMode::Stars).unwrap();
     let bank = bank(&model, &[(160, 32, 32), (32, 96, 160)]);
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());

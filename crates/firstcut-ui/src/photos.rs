@@ -343,6 +343,21 @@ impl CullScreen {
         response
     }
 
+    /// A photo that stands for its batch, in the overview.
+    pub(crate) fn cover(&mut self, sheet: &Ui, id: PhotoId, place: Rect, images: &FrameImages<'_>) {
+        match images.thumbs.get(&id.0) {
+            Some(pixels) => {
+                let image = Rect::from_center_size(place.center(), fit_into(place.size(), pixels.source_size));
+                let texture = self.textures.paint(sheet.ctx(), id.0, pixels);
+                sheet.painter().image(texture, image, WHOLE, Color32::WHITE);
+            }
+            None => {
+                sheet.painter().rect_filled(place, 0.0, theme::SLOT);
+                failed_mark(sheet.painter(), id, place, images);
+            }
+        }
+    }
+
     /// The name on the left and the marks on the right, on one line.
     fn caption(&self, ui: &Ui, cell: &Cell, area: Rect, selected: bool) {
         let y = area.top() + 10.0;

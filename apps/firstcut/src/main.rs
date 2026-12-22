@@ -154,7 +154,9 @@ fn ask_system_panel(request: firstcut_ui::PickRequest) -> Option<PathBuf> {
     let panel = rfd::FileDialog::new();
     match request {
         PickRequest::OpenFolder => panel.set_title("Open Folder").pick_folder(),
-        PickRequest::FinishFolder | PickRequest::DefaultFinishFolder => panel.set_title("Choose Folder").pick_folder(),
+        PickRequest::FinishFolder | PickRequest::DefaultFinishFolder | PickRequest::UnkeptFolder | PickRequest::DefaultUnkeptFolder => {
+            panel.set_title("Choose Folder").pick_folder()
+        }
         PickRequest::FinishList | PickRequest::DefaultFinishList => {
             panel.set_title("Save List").set_file_name("Kept photos.txt").add_filter("Text", &["txt"]).save_file()
         }
@@ -387,6 +389,8 @@ impl Shell {
             None => return,
         };
         match received {
+            // The folder was closed while it was still being read: nobody waits for it.
+            Ok(_) if self.model.phase() == Phase::Welcome => self.open_job = None,
             Ok(Ok(session)) => {
                 self.open_job = None;
                 self.model.finish_open(session);
@@ -528,7 +532,7 @@ impl eframe::App for Shell {
         let zoomed = self.screen.is_zoomed();
         let pump_began = Instant::now();
         let zoom = self.screen.zoom();
-        if self.bank.pump(&mut self.model, viewport, zoomed, zoom) {
+        if self.bank.pump(&mut self.model, viewport, zoomed, zoom, self.screen.cover_ids()) {
             ui.ctx().request_repaint();
         }
         // An exact develop is deliberately deferred while the cursor moves. Egui only repaints
@@ -1013,7 +1017,7 @@ impl DecodeBank {
 
     /// Drains finished decodes, reconciles the catalog when the model says it changed, reports
     /// the focus window, and fills the workers. `true` when pixels arrived.
-    fn pump(&mut self, model: &mut Model, viewport: Viewport, zoomed: bool, zoom: f32) -> bool {
+    fn pump(&mut self, model: &mut Model, viewport: Viewport, zoomed: bool, zoom: f32, covers: &[PhotoId]) -> bool {
         let mut changed = false;
         loop {
             match self.results.try_recv() {
@@ -1083,8 +1087,15 @@ impl DecodeBank {
             self.last_navigation = Instant::now();
         }
         let exact_raw = model.exact_raw() && self.last_navigation.elapsed() >= EXACT_RAW_SETTLE;
+        // The batch overview shows photos from all over the shoot. The first three windows are the
+        // batches around the cursor; a window after them asks for thumbnails only.
+        let mut windows = model.focus_windows();
+        if !covers.is_empty() {
+            windows.resize(windows.len().max(3), Vec::new());
+            windows.push(covers.to_vec());
+        }
         let focus = Focus {
-            windows: model.focus_windows(),
+            windows,
             // Wider than any prefetch window, so the pipeline's own budgets decide the reach.
             sequence: model.focus_sequence(FOCUS_SEQUENCE_REACH, FOCUS_SEQUENCE_REACH),
             current,
@@ -1275,7 +1286,7 @@ mod tests {
         let mut bank = DecodeBank::new(TierBudgets::default(), 2, None, None);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !bank.failures.contains_key(&id.0) && Instant::now() < deadline {
-            bank.pump(&mut model, Viewport::new(800, 600), false, 1.0);
+            bank.pump(&mut model, Viewport::new(800, 600), false, 1.0, &[]);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(bank.frame(id).is_none(), "the synthetic photo has no pixels to show");

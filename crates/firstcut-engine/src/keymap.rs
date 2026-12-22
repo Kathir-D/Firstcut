@@ -572,6 +572,21 @@ mod tests {
         assert_eq!(map.binding(&caps, RatingMode::Stars).map(|binding| binding.command.as_str()), Some("settings.autoAdvance.toggle"));
     }
 
+    /// B, ⌘L and ⌘W got a default command after users already had keymap files.
+    #[test]
+    fn a_key_the_user_bound_before_keeps_the_users_command() {
+        let theirs = [chord(KeyName::B, &[]), chord(KeyName::L, &[Modifier::Command]), chord(KeyName::W, &[Modifier::Command])];
+        let mut user = Keymap::default();
+        for chord in &theirs {
+            assert!(Keymap::defaults().binding(chord, RatingMode::Stars).is_some(), "a default uses {}", chord.display());
+            user.bind(chord, "photo.next", None, None);
+        }
+        let effective = user.layered(&Keymap::defaults());
+        for chord in &theirs {
+            assert_eq!(effective.binding(chord, RatingMode::Stars).map(|binding| binding.command.as_str()), Some("photo.next"));
+        }
+    }
+
     #[test]
     fn the_user_map_replaces_the_default_chord_and_every_default_chord_of_that_command() {
         let defaults = Keymap::defaults();

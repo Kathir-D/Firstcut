@@ -71,6 +71,12 @@ impl CullScreen {
                     }
                     for (field, value) in rows {
                         info_row(panel, field_label(field), &value);
+                        // Only when it matters: sharpness cannot be judged on a small preview.
+                        if field == InfoFieldJson::Dimensions
+                            && let Some((width, height)) = low_res_preview(photo)
+                        {
+                            info_row(panel, "Low-res preview", &format!("{width} × {height}"));
+                        }
                     }
                 }
             });
@@ -138,6 +144,25 @@ fn info_value(field: InfoFieldJson, photo: &PhotoVm, model: &Model) -> Option<St
         }
         InfoFieldJson::Histogram => None,
     }
+}
+
+/// The size of the camera's preview when it is half the photo or less. The photo on screen is then
+/// a small JPEG scaled up, and looks softer than the file is.
+pub(crate) fn low_res_preview(photo: &PhotoVm) -> Option<(u32, u32)> {
+    let meta = &photo.meta;
+    let best = meta.full_preview.as_ref().or(meta.preview.as_ref())?;
+    is_low_res((best.width, best.height), (meta.width, meta.height)).then_some((best.width, best.height))
+}
+
+fn is_low_res(preview: (u32, u32), photo: (u32, u32)) -> bool {
+    let long_side = photo.0.max(photo.1);
+    long_side > 0 && preview.0.max(preview.1).saturating_mul(2) <= long_side
+}
+
+/// The time of day the camera's clock read.
+pub(crate) fn clock_time(unix_ms: i64, offset_minutes: i16) -> String {
+    let seconds = (unix_ms + i64::from(offset_minutes) * 60_000).rem_euclid(86_400_000) / 1000;
+    format!("{:02}:{:02}:{:02}", seconds / 3600, seconds % 3600 / 60, seconds % 60)
 }
 
 fn shutter_time(seconds: f32) -> String {
@@ -223,6 +248,22 @@ fn draw_histogram(panel: &mut Ui, histogram: Option<&Histogram>, rgb: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_of_half_the_photo_is_low_res() {
+        assert!(is_low_res((1620, 1080), (6000, 4000)));
+        assert!(is_low_res((1080, 1620), (6000, 4000)), "the camera can store a portrait frame turned");
+        assert!(!is_low_res((6000, 4000), (6000, 4000)));
+        assert!(!is_low_res((4096, 2731), (6000, 4000)));
+        assert!(!is_low_res((1620, 1080), (0, 0)), "an unknown size is no claim");
+    }
+
+    #[test]
+    fn the_clock_time_is_the_cameras_not_utc() {
+        assert_eq!(clock_time(1_787_860_440_010, 0), "19:54:00");
+        assert_eq!(clock_time(1_787_860_440_010, -300), "14:54:00");
+        assert_eq!(clock_time(-1_000, 0), "23:59:59", "a camera without a date still shows a time");
+    }
 
     #[test]
     fn every_field_has_a_place_in_the_inspector() {

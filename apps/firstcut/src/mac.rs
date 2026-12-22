@@ -48,7 +48,7 @@ enum TitleBar {
 
 pub struct MacWindow {
     /// The menu bar must outlive the window; dropping it empties the bar.
-    _bar: Menu,
+    bar: Menu,
     lines: Vec<Line>,
     clicks: mpsc::Receiver<usize>,
     title_bar: TitleBar,
@@ -80,7 +80,7 @@ impl MacWindow {
         match build(screen, model, &mut lines) {
             Ok(bar) => {
                 bar.init_for_nsapp();
-                Some(Self { _bar: bar, lines, clicks, title_bar: set_title_bar(TitleBar::System) })
+                Some(Self { bar, lines, clicks, title_bar: set_title_bar(TitleBar::System) })
             }
             Err(err) => {
                 eprintln!("firstcut: the menu bar could not be built: {err}");
@@ -105,8 +105,11 @@ impl MacWindow {
         let mut items = flatten(screen, model);
         let mut acted = false;
         while let Ok(index) = self.clicks.try_recv() {
+            // The click names a line as it was shown; the recent shoots can have moved since.
+            let shown = self.lines.get(index).and_then(|line| line.shown.as_ref()).map(|shown| &shown.action);
             if let Some(item) = items.get(index)
                 && item.enabled
+                && shown == Some(&item.action)
             {
                 screen.run_menu_action(ctx, model, &item.action);
                 acted = true;
@@ -117,6 +120,22 @@ impl MacWindow {
         }
         if acted {
             items = flatten(screen, model);
+        }
+        // File → Open Recent grew or shrank. The lines are numbered by their place, so the whole bar
+        // is built again.
+        if items.len() != self.lines.len() {
+            let mut lines = Vec::new();
+            match build(screen, model, &mut lines) {
+                Ok(bar) => {
+                    bar.init_for_nsapp();
+                    self.bar = bar;
+                    self.lines = lines;
+                }
+                Err(err) => {
+                    eprintln!("firstcut: the menu bar could not be built: {err}");
+                    return;
+                }
+            }
         }
         // The system answers a menu shortcut before the window sees the key. While a key is
         // being recorded, or a dialog is up, the window must see it.

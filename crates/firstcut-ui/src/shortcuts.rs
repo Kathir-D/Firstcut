@@ -32,6 +32,7 @@ pub(crate) const GROUPS: &[Group] = &[
             row("Previous photo", &[("photo.previous", None)]),
             row("Next batch", &[("batch.next", None)]),
             row("Previous batch", &[("batch.previous", None)]),
+            row("Go to batch", &[("batch.goto", None)]),
         ],
     },
     Group {
@@ -73,6 +74,7 @@ pub(crate) const GROUPS: &[Group] = &[
             row("Grid of the batch", &[("view.grid", None)]),
             row("Compare 2, then 3, then off", &[("view.compare", Some(2))]),
             row("Compare 3 or 4", &[("view.compare", Some(3)), ("view.compare", Some(4))]),
+            row("All batches", &[("view.batches", None)]),
             row("Zoom to 100% or fit", &[("zoom.toggle", None)]),
             row("Keep the zoom on the next photo", &[("zoom.lock.toggle", None)]),
             row("Info", &[("panel.info", None)]),
@@ -86,6 +88,7 @@ pub(crate) const GROUPS: &[Group] = &[
         title: "Shoot",
         rows: &[
             row("Open folder", &[("file.open", None)]),
+            row("Close folder", &[("file.close", None)]),
             row("Finish", &[("cull.finish", None)]),
             row("Undo", &[("edit.undo", None)]),
             row("Redo", &[("edit.redo", None)]),
@@ -198,7 +201,8 @@ mod tests {
     fn every_command_a_key_can_run_has_a_line() {
         for command in REGISTRY.iter().filter(|command| command.params.is_empty()) {
             // The sheet's own buttons and the queries a script asks: no key makes sense for them.
-            let exempt = command.id.starts_with("finish.") || command.id.starts_with("engine.") || command.id == "error.dismiss";
+            let exempt =
+                command.id.starts_with("finish.") || command.id.starts_with("engine.") || ["error.dismiss", "file.recents"].contains(&command.id);
             assert!(exempt || is_listed(command.id), "{} has no line in the shortcut sheet", command.id);
         }
     }

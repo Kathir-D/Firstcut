@@ -15,10 +15,11 @@ use egui::{Align, Align2, Color32, Label, Layout, Role, ScrollArea, Sense, Ui, W
 use firstcut_engine::keymap::ModeName;
 use firstcut_engine::model::{ArrowBehavior, EnteringBatchBehavior, Model};
 use firstcut_engine::settings::{InfoFieldJson, KeepMappingJson, MetadataJson, PerformanceJson};
-use firstcut_types::RatingMode;
+use firstcut_types::{BatchingMode, RatingMode};
 
 use crate::cull::PickRequest;
-use crate::finish_sheet::{kept_kind_of, kept_path, kept_row, unkept_folder, unkept_kind_of, unkept_row};
+use crate::finish_sheet::{UnkeptKind, kept_kind_of, kept_path, kept_row, unkept_folder, unkept_kind_of, unkept_row};
+use crate::first_open::batching_hint;
 use crate::input::chord_from_event;
 use crate::shortcuts::{GROUPS, command_title};
 use crate::theme::{self, Emphasis, button, check, choice, form_row, icon, slider};
@@ -97,6 +98,13 @@ impl SettingsScreen {
     pub(crate) fn set_destination(model: &mut Model, path: &str) {
         let mut general = model.settings().clone();
         general.finish_kept = kept_kind_of(&general.finish_kept).apply(path);
+        model.set_general_settings(general);
+    }
+
+    /// The same for the photos that are not kept.
+    pub(crate) fn set_unkept_folder(model: &mut Model, path: &str) {
+        let mut general = model.settings().clone();
+        general.finish_unkept = UnkeptKind::Subfolder.apply(path);
         model.set_general_settings(general);
     }
 
@@ -310,6 +318,14 @@ fn general_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     let mut general = model.settings().clone();
     let mut changed = false;
 
+    changed |= form_row(body, "Batch by", |ui| {
+        let changed = choice(ui, "Batch by", MENU, &mut general.batching_mode, &[(BatchingMode::Plays, "Plays"), (BatchingMode::Bursts, "Bursts")]);
+        hint(ui, batching_hint(general.batching_mode));
+        if model.folder().is_some() {
+            hint(ui, "In this shoot, the batches you opened stay as they are.");
+        }
+        changed
+    });
     changed |= form_row(body, "Rate with", |ui| {
         choice(ui, "Rate with", MENU, &mut general.rating_mode, &[(RatingMode::Stars, "Stars"), (RatingMode::KeepNotKeep, "Keep or not keep")])
     });
@@ -339,14 +355,15 @@ fn general_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     // sheet seeds from these when it opens, exactly like v1's `showFinishOptions`.
     let mut kept_kind = kept_kind_of(&general.finish_kept);
     let mut path = kept_path(&general.finish_kept);
-    let (kept_changed, pick) = kept_row(body, "Finish: kept photos", &mut kept_kind, &mut path, true);
+    let (kept_changed, pick) = kept_row(body, "Finish: kept photos", &mut kept_kind, &mut path, None);
     if kept_changed {
         general.finish_kept = kept_kind.apply(&path);
         changed = true;
     }
     let mut unkept_kind = unkept_kind_of(&general.finish_unkept);
     let mut folder = unkept_folder(&general.finish_unkept);
-    if unkept_row(body, "Finish: the others", &mut unkept_kind, &mut folder) {
+    let (unkept_changed, unkept_pick) = unkept_row(body, "Finish: the others", &mut unkept_kind, &mut folder, None);
+    if unkept_changed {
         general.finish_unkept = unkept_kind.apply(&folder);
         changed = true;
     }
@@ -359,7 +376,7 @@ fn general_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     if changed {
         model.set_general_settings(general);
     }
-    pick
+    pick.or(unkept_pick)
 }
 
 fn percent(value: f64) -> String {
