@@ -46,7 +46,8 @@ sweep (§4.5) is enforced across the workspace.
   machine's RAM. Session data lives in each platform's data folder.
 - Moves and copies never replace or delete another file, and free space is checked per
   volume. Undo Finish removes a folder that the run made and that undo emptied, and leaves the
-  folders that were there before.
+  folders that were there before. Finish into a folder inside another one, such as `Day1/Rejects`,
+  takes only that folder out of the cull, and undo brings back the photos that were in it before.
 - Finish moves the files off the window thread, with progress and a Stop button. The whole run is
   logged before the first file moves, so a run that was stopped or killed can still be undone, and
   the summary screen offers Undo Last Finish after a relaunch.

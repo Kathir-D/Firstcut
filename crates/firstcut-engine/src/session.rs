@@ -1327,18 +1327,38 @@ pub fn tier_counts_at(snapshot: &SessionSnapshot, mode: RatingMode, keep_stars: 
 
 // ─────────────────────────────────────────────────────────── finish cull (todo.md §9.7)
 
-/// The marker's second line when the run made the folder: Undo Finish removes only such a
-/// folder, and only once the marker is all that is left in it. The line is on disk, so the rule
-/// holds after the app is quit and reopened.
-const MARKER_MADE_BY_RUN: &str = "Firstcut made this folder, so Undo Finish removes it when it is empty again.";
+/// What a Finish marker says, line by line. It is on disk, so Undo Finish still knows after the app
+/// is quit and reopened which markers and folders the run made.
+struct MarkerNote {
+    /// The run that wrote the marker: the time in its log rows. Undo removes only the markers of its
+    /// own run, because a marker of an earlier run still hides the photos of that run.
+    run: i64,
+    /// How many folders the run made: this one and the ones above it. Zero when it was there before.
+    made: usize,
+}
 
-fn fs_write_marker(path: &Path, made_by_run: bool) -> std::io::Result<()> {
-    let mut text = String::from("Firstcut moved photos here in a Finish Cull run, so this folder is skipped when the shoot is scanned.\n");
-    if made_by_run {
-        text.push_str(MARKER_MADE_BY_RUN);
-        text.push('\n');
+const MARKER_MADE_BY_RUN: &str = "Firstcut made this folder, so Undo Finish removes it when it is empty again.";
+const MARKER_RUN: &str = "Finish run: ";
+const MARKER_MADE: &str = "Folders made by the run: ";
+
+impl MarkerNote {
+    fn write(&self, marker: &Path) -> std::io::Result<()> {
+        let mut text = String::from("Firstcut moved photos here in a Finish Cull run, so this folder is skipped when the shoot is scanned.\n");
+        text.push_str(&format!("{MARKER_RUN}{}\n", self.run));
+        if self.made > 0 {
+            text.push_str(&format!("{MARKER_MADE_BY_RUN}\n{MARKER_MADE}{}\n", self.made));
+        }
+        fs::write(marker, text)
     }
-    std::fs::write(path, text)
+
+    /// The note, or `None` when there is no marker. A marker from before the run was written down
+    /// has no run, and says at most that its own folder was made.
+    fn read(marker: &Path) -> Option<(Option<i64>, usize)> {
+        let text = fs::read_to_string(marker).ok()?;
+        let run = text.lines().find_map(|line| line.strip_prefix(MARKER_RUN)?.parse().ok());
+        let made = text.lines().find_map(|line| line.strip_prefix(MARKER_MADE)?.parse().ok());
+        Some((run, made.unwrap_or_else(|| usize::from(text.lines().any(|line| line == MARKER_MADE_BY_RUN)))))
+    }
 }
 
 /// How far a Finish run (or its undo) is, shared between the thread that moves the files and the
@@ -1460,10 +1480,10 @@ impl Session {
         let kept_names =
             if plan.ops.iter().any(|op| op.kind == firstcut_fileops::FileOpKind::WriteList) { self.kept_file_names()? } else { Vec::new() };
 
+        let now = firstcut_catalog::now_ms();
         let (finish_id, row_ids) = {
             let state = self.state();
             let finish_id = records::last_finish_id(&state.db)?.unwrap_or(0) + 1;
-            let now = firstcut_catalog::now_ms();
             let rows: Vec<records::FileOpRow> = plan
                 .ops
                 .iter()
@@ -1486,7 +1506,7 @@ impl Session {
 
         // The folders are marked before a file goes into them, for the same reason: a run that was
         // stopped must not bring the photos it moved back into the cull at the next open.
-        let marked = self.mark_finish_folders(plan.ops.iter().filter_map(|op| op.to.as_deref()));
+        let marked = self.mark_finish_folders(plan.ops.iter().filter_map(|op| Some((&op.kind, op.to.as_deref()?))), now);
 
         let mut executed = Vec::with_capacity(plan.ops.len());
         let mut log_error = None;
@@ -1594,7 +1614,7 @@ impl Session {
             progress.advance();
         }
         let executed: Vec<firstcut_fileops::ExecutedOp> = logged.into_iter().map(|(_, op)| op).collect();
-        self.remove_emptied_finish_folders(&executed);
+        self.unmark_undone_finish_folders(&executed, rows.first().map(|row| row.at_ms));
         if !keep_run {
             records::clear_file_ops(&self.state().db, finish_id)?;
         }
@@ -1616,21 +1636,25 @@ impl Session {
         done.iter().all(|op| op.kind.is_undoable()) && done.iter().any(|op| op.dst.is_some() && op.kind != firstcut_fileops::FileOpKind::MarkRejected)
     }
 
-    /// Marks the top-level folders Finish is about to put files into *inside the shoot*, so a rescan
-    /// does not find the photos it moved and bring them back into the cull. Returns the folders this
-    /// call marked, with whether it made them.
-    fn mark_finish_folders<'a>(&self, destinations: impl Iterator<Item = &'a str>) -> Vec<(PathBuf, bool)> {
+    /// Marks the folders Finish is about to put photos into *inside the shoot*, so a rescan does not
+    /// find the photos it moved and bring them back into the cull. Returns the folders this call
+    /// marked, with how many folders it made for each.
+    fn mark_finish_folders<'a>(
+        &self,
+        destinations: impl Iterator<Item = (&'a firstcut_fileops::FileOpKind, &'a str)>,
+        run: i64,
+    ) -> Vec<(PathBuf, usize)> {
         let mut marked = Vec::new();
         for folder in self.finish_folders(destinations) {
             let marker = folder.join(firstcut_meta::meta::FINISH_MARKER);
             if marker.exists() {
                 continue;
             }
-            let new = !folder.exists();
+            let made = folder.ancestors().take_while(|above| *above != self.folder && !above.exists()).count();
             // A folder that cannot be made or marked is not an error here: the operations that need
             // it fail next, each with its own reason.
-            if fs::create_dir_all(&folder).is_ok() && fs_write_marker(&marker, new).is_ok() {
-                marked.push((folder, new));
+            if fs::create_dir_all(&folder).is_ok() && (MarkerNote { run, made }).write(&marker).is_ok() {
+                marked.push((folder, made));
             }
         }
         marked
@@ -1639,63 +1663,77 @@ impl Session {
     /// Takes the marker off each folder that no file reached (every operation failed, or the run was
     /// cancelled first). Without this, photos the user already had in that folder would drop out of
     /// the cull.
-    fn unmark_unused_finish_folders(&self, marked: &[(PathBuf, bool)], executed: &[firstcut_fileops::ExecutedOp]) {
+    fn unmark_unused_finish_folders(&self, marked: &[(PathBuf, usize)], executed: &[firstcut_fileops::ExecutedOp]) {
         let used = self.finish_folders(Self::done_destinations(executed));
-        for (folder, new) in marked {
-            if used.contains(folder) {
-                continue;
+        self.unmark_finish_folders(marked.iter().filter(|(folder, _)| !used.contains(folder)).cloned());
+    }
+
+    /// Removes the marker of each folder, and then the folders the run made that are empty.
+    fn unmark_finish_folders(&self, folders: impl Iterator<Item = (PathBuf, usize)>) {
+        let mut made_by_run = std::collections::BTreeSet::new();
+        for (folder, made) in folders {
+            if fs::remove_file(folder.join(firstcut_meta::meta::FINISH_MARKER)).is_ok() {
+                made_by_run.extend(folder.ancestors().take_while(|above| *above != self.folder).take(made).map(Path::to_path_buf));
             }
-            let _ = fs::remove_file(folder.join(firstcut_meta::meta::FINISH_MARKER));
-            if *new {
-                let _ = fs::remove_dir(folder); // only ever removes an empty folder
-            }
+        }
+        // A folder sorts before the folders in it, so the innermost ones go first.
+        for folder in made_by_run.iter().rev() {
+            let _ = fs::remove_dir(folder); // only ever removes an empty folder
         }
     }
 
     /// Where the operations that finished put their files.
-    fn done_destinations(executed: &[firstcut_fileops::ExecutedOp]) -> impl Iterator<Item = &str> {
-        executed.iter().filter(|op| op.is_done()).filter_map(|op| op.dst.as_deref())
+    fn done_destinations(executed: &[firstcut_fileops::ExecutedOp]) -> impl Iterator<Item = (&firstcut_fileops::FileOpKind, &str)> {
+        executed.iter().filter(|op| op.is_done()).filter_map(|op| Some((&op.kind, op.dst.as_deref()?)))
     }
 
-    /// The top-level folders inside the shoot that these destinations are in.
-    fn finish_folders<'a>(&self, destinations: impl Iterator<Item = &'a str>) -> std::collections::BTreeSet<PathBuf> {
+    /// The folders inside the shoot that these operations put photos straight into. It is the photo's
+    /// own folder and not one above it: a marker on `Day1` would hide the whole day because
+    /// `Day1/Rejects` got a photo. A kept list is no photo, so its folder is not one of them.
+    fn finish_folders<'a>(
+        &self,
+        destinations: impl Iterator<Item = (&'a firstcut_fileops::FileOpKind, &'a str)>,
+    ) -> std::collections::BTreeSet<PathBuf> {
+        use firstcut_fileops::FileOpKind;
+        let parents: std::collections::BTreeSet<&Path> = destinations
+            .filter(|(kind, _)| matches!(kind, FileOpKind::Move | FileOpKind::Copy))
+            .filter_map(|(_, dst)| Path::new(dst).parent())
+            .collect();
         let mut folders = std::collections::BTreeSet::new();
-        for dst in destinations {
-            let dst = Path::new(dst);
+        for parent in parents {
             // A folder the user picked can spell the way to the shoot differently: through a
-            // symlink, or without the `\\?\` that Windows puts in front of a resolved path.
-            let resolved = if dst.starts_with(&self.folder) { None } else { firstcut_fileops::resolved_path(dst) };
-            let Ok(relative) = resolved.as_deref().unwrap_or(dst).strip_prefix(&self.folder) else {
+            // symlink, or without the `\\?\` that Windows puts in front of a resolved path. Only the
+            // folder is resolved: the photo can be a symlink itself, to a file somewhere else.
+            let resolved = if parent.starts_with(&self.folder) { None } else { firstcut_fileops::resolved_path(parent) };
+            let Ok(relative) = resolved.as_deref().unwrap_or(parent).strip_prefix(&self.folder) else {
                 continue;
             };
-            let mut parts = relative.components();
-            let (Some(first), Some(_file)) = (parts.next(), parts.next()) else {
+            if relative.as_os_str().is_empty() {
                 continue; // a file straight in the shoot folder is not inside a new folder
-            };
-            folders.insert(self.folder.join(first.as_os_str()));
+            }
+            folders.insert(self.folder.join(relative));
         }
         folders
     }
 
-    /// After an undo, tidies each Finish folder that holds nothing but its marker, so the shoot
-    /// looks as it did before the run: the marker goes (a later scan reads the folder again), and
-    /// a folder the run made goes with it. A folder with anything else in it (a file the user
-    /// put there, a file undo could not move back) keeps its marker and stays.
-    fn remove_emptied_finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp]) {
-        for folder in self.finish_folders(Self::done_destinations(executed)) {
-            let marker = folder.join(firstcut_meta::meta::FINISH_MARKER);
-            let Ok(entries) = fs::read_dir(&folder) else {
-                continue;
+    /// After an undo, tidies each Finish folder of `run` that has none of the run's photos left, so
+    /// the shoot looks as it did before: the marker goes (a later scan reads the folder again, with
+    /// the photos the user had there), and an empty folder the run made goes with it. A folder that
+    /// still has a photo undo could not move back keeps its marker, and so does one that an earlier
+    /// run marked.
+    fn unmark_undone_finish_folders(&self, executed: &[firstcut_fileops::ExecutedOp], run: Option<i64>) {
+        let left = self.finish_folders(Self::done_destinations(executed).filter(|(_, dst)| Path::new(dst).symlink_metadata().is_ok()));
+        let undone = self.finish_folders(Self::done_destinations(executed)).into_iter().filter(|folder| !left.contains(folder));
+        self.unmark_finish_folders(undone.filter_map(|folder| {
+            let (marked_by, made) = MarkerNote::read(&folder.join(firstcut_meta::meta::FINISH_MARKER))?;
+            let ours = match marked_by {
+                Some(marked_by) => run == Some(marked_by),
+                // A marker that names no run can belong to an earlier one, so it goes only when it
+                // hides nothing.
+                None => fs::read_dir(&folder).is_ok_and(|entries| entries.count() == 1),
             };
-            let names: Vec<_> = entries.filter_map(|entry| entry.ok().map(|entry| entry.file_name())).collect();
-            if names.len() != 1 || names.iter().any(|name| name != firstcut_meta::meta::FINISH_MARKER) {
-                continue;
-            }
-            let made_by_run = fs::read_to_string(&marker).is_ok_and(|text| text.lines().any(|line| line == MARKER_MADE_BY_RUN));
-            if fs::remove_file(&marker).is_ok() && made_by_run {
-                let _ = fs::remove_dir(&folder);
-            }
-        }
+            ours.then_some((folder, made))
+        }));
     }
 
     /// Re-reads the folder after files have moved: the session's idea of where things are is
@@ -3012,6 +3050,97 @@ mod tests {
         assert!(session.undo_finish().unwrap().summary.is_clean());
         assert_eq!(session.snapshot().photos.len(), 6);
         assert!(!folder.path().join("Rejects").exists(), "undo takes the folder it made away");
+    }
+
+    /// Finish into a folder inside a day folder: only that folder leaves the cull, and undo brings
+    /// back every photo and removes the folders the run made.
+    #[test]
+    fn a_nested_finish_folder_does_not_hide_the_folder_above_it() {
+        use firstcut_fileops::{FinishOptions, KeptAction, UnkeptAction};
+        let subfolder = |path: &str| UnkeptAction::MoveToSubfolder(path.to_string());
+        let list = KeptAction::WriteList("Day1/kept.txt".to_string());
+        let split = KeptAction::SplitByStars("Day1/Selects".to_string());
+        // What Finish does, and how many photos are in the cull after it.
+        for (kept, unkept, left) in [
+            (KeptAction::None, subfolder("Day1/Rejects"), 2),
+            (KeptAction::None, subfolder("Day1/New/Rejects"), 2),
+            (list, UnkeptAction::Nothing, 6),
+            (split, UnkeptAction::Nothing, 4),
+        ] {
+            let folder = six_jpegs();
+            let day = folder.path().join("Day1");
+            fs::create_dir(&day).unwrap();
+            for n in 1..=4 {
+                let name = format!("IMG_{n:04}.JPG");
+                fs::rename(folder.path().join(&name), day.join(&name)).unwrap();
+            }
+            let sessions = tempfile::tempdir().unwrap();
+            let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+            for n in 1..=2 {
+                session.set_rating(firstcut_batching::batch::photo_id(&format!("Day1/IMG_{n:04}.JPG")), Rating::stars(5)).unwrap();
+            }
+            let options = FinishOptions { kept, unkept, ..Default::default() };
+            let run = session.execute_finish(&session.plan_finish(&options).unwrap()).unwrap();
+            assert!(run.summary.is_clean() && run.summary.done > 0, "{options:?}: {:?}", run.summary);
+            assert_eq!(session.snapshot().photos.len(), left, "{options:?}");
+            assert!(session.undo_finish().unwrap().summary.is_clean());
+            assert_eq!(session.snapshot().photos.len(), 6, "{options:?}");
+            assert_eq!(names(&day).len(), 4, "{options:?}: {:?}", names(&day));
+            assert!(!["Rejects", "New", "Selects"].iter().any(|made| day.join(made).exists()), "{options:?}");
+        }
+    }
+
+    /// Photos the user already had in the Finish folder come back with an undo, but the photos of an
+    /// earlier run do not.
+    #[test]
+    fn undo_removes_only_the_marker_of_its_own_run() {
+        let folder = six_jpegs();
+        let mine = folder.path().join("Mine");
+        fs::create_dir(&mine).unwrap();
+        fs::rename(folder.path().join("IMG_0001.JPG"), mine.join("IMG_0001.JPG")).unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        for n in 2..=5 {
+            session.set_rating(firstcut_batching::batch::photo_id(&format!("IMG_{n:04}.JPG")), Rating::stars(5)).unwrap();
+        }
+        session.set_rating(firstcut_batching::batch::photo_id("Mine/IMG_0001.JPG"), Rating::stars(5)).unwrap();
+        let finish = || session.execute_finish(&session.plan_finish(&subfolder_options("Mine")).unwrap()).unwrap();
+
+        assert_eq!(finish().summary.done, 1);
+        assert_eq!(session.snapshot().photos.len(), 4, "the whole folder is out of the cull");
+        session.set_rating(firstcut_batching::batch::photo_id("IMG_0002.JPG"), Rating::default()).unwrap();
+        assert_eq!(finish().summary.done, 2, "the photo and its sidecar");
+        assert_eq!(session.snapshot().photos.len(), 3);
+
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert_eq!(session.snapshot().photos.len(), 4, "the first run still hides the folder");
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert_eq!(session.snapshot().photos.len(), 6, "the user's own photo is back too");
+    }
+
+    /// A photo can be a symlink to a file outside the shoot. The folder it goes to is marked all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_photo_that_is_a_symlink_stays_out_of_the_cull_after_finish() {
+        use std::os::unix::fs::symlink;
+        let real = six_jpegs();
+        let shoot = tempfile::tempdir().unwrap();
+        for n in 1..=6 {
+            let name = format!("IMG_{n:04}.JPG");
+            symlink(real.path().join(&name), shoot.path().join(&name)).unwrap();
+        }
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("shoot");
+        symlink(shoot.path(), &link).unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let session = Session::open_in(shoot.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        session.set_rating(firstcut_batching::batch::photo_id("IMG_0001.JPG"), Rating::stars(5)).unwrap();
+        let chosen = link.join("Rejects").display().to_string();
+        let run = session.execute_finish(&session.plan_finish(&subfolder_options(&chosen)).unwrap()).unwrap();
+        assert!(run.summary.is_clean(), "{:?}", run.summary.failed);
+        assert_eq!(session.snapshot().photos.len(), 1);
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert_eq!(session.snapshot().photos.len(), 6);
     }
 
     #[test]

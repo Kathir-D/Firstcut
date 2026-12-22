@@ -651,7 +651,8 @@ pub fn resolve_destination(folder: &Path, root: &str) -> std::result::Result<Pat
 }
 
 /// [`resolve_destination`] for a folder the photos go straight into. That cannot be the shoot folder:
-/// each photo would only get a new name beside itself.
+/// a photo there would only get a new name beside itself, and one from a subfolder would still be in
+/// the cull after the run, because the shoot folder is what the scan reads.
 pub fn resolve_folder_destination(folder: &Path, root: &str) -> std::result::Result<PathBuf, PathEscape> {
     let destination = resolve_destination(folder, root)?;
     let same =

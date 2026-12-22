@@ -1224,6 +1224,12 @@ impl Model {
         }
         self.current_batch_index = self.current_batch_index.min(self.batches.len().saturating_sub(1));
         self.current_photo_index = self.current_photo_index.min(self.current_batch().map_or(0, BatchVm::count).saturating_sub(1));
+        // The re-batch that waited can have put the photo on screen in another batch: the user is in
+        // that one now, so a later cut must not change it.
+        if waiting && let Some(batch) = self.current_batch().cloned() {
+            self.mark_current_batch_visited();
+            self.push_cursor(&batch);
+        }
         self.catalog_revision = self.catalog_revision.saturating_add(1);
         // `last_error` is left alone: a file landing in the folder does not answer an alert the
         // user has not read yet.
@@ -2795,5 +2801,28 @@ mod tests {
         model.drain_session_messages();
         let listed: usize = model.batches().iter().map(BatchVm::count).sum();
         assert_eq!((model.photos().len(), listed), (4, 4));
+    }
+
+    /// A re-batch waits while a rescan lands. The batch it puts the photo on screen in is visited.
+    #[test]
+    fn a_rescan_with_a_waiting_rebatch_marks_the_batch_on_screen() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = play_shoot(4);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.set_up_folder(BatchingMode::Bursts, RatingMode::Stars).unwrap();
+        let session = model.session.clone().unwrap();
+        session.set_batching_mode(BatchingMode::Plays).unwrap();
+        model.pending_batches.lock().unwrap().push(session.snapshot().batches);
+        model.go_to_batch(2);
+        let photo = model.current_photo_id().unwrap();
+        model.rescan_folder().unwrap();
+        model.drain_session_messages();
+
+        assert_eq!(model.current_photo_id(), Some(photo));
+        let current = model.current_batch().unwrap().clone();
+        let saved = session.snapshot();
+        assert!(current.visited && saved.visited.contains(&current.id.0));
+        assert_eq!(saved.cursor.map(|cursor| cursor.batch), Some(current.id));
     }
 }

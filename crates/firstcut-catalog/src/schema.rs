@@ -45,17 +45,27 @@ pub fn migrate(conn: &Connection) -> Result<i64> {
 /// The last builds of the Swift app also wrote a version 4, with `batching_mode` but without
 /// `setup_done`. Such a folder was culled already, so it keeps its mode and is not asked.
 fn add_setup_done(conn: &Connection) -> Result<()> {
-    let found: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('session') WHERE name = 'setup_done'", [], |row| row.get(0))?;
-    if found == 0 {
-        apply(
-            conn,
-            &Migration {
-                version: user_version(conn)?,
-                sql: "ALTER TABLE session ADD COLUMN setup_done INTEGER NOT NULL DEFAULT 0; UPDATE session SET setup_done = 1;",
-            },
-        )?;
+    if has_setup_done(conn)? {
+        return Ok(());
     }
-    Ok(())
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    // Another process that opened the folder at the same moment can have added it before this one
+    // got the lock.
+    let result = has_setup_done(conn).and_then(|found| {
+        if !found {
+            conn.execute_batch("ALTER TABLE session ADD COLUMN setup_done INTEGER NOT NULL DEFAULT 0; UPDATE session SET setup_done = 1;")?;
+        }
+        Ok(conn.execute_batch("COMMIT")?)
+    });
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+fn has_setup_done(conn: &Connection) -> Result<bool> {
+    let found: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('session') WHERE name = 'setup_done'", [], |row| row.get(0))?;
+    Ok(found > 0)
 }
 
 /// [`migrate`] over an explicit list, which is what makes the two guards in it *testable*:
@@ -446,5 +456,29 @@ mod tests {
         assert_eq!(db.batching_mode().unwrap(), firstcut_types::BatchingMode::Plays);
         let stars: i64 = db.conn().query_row("SELECT stars FROM ratings WHERE photo_id = 1", [], |row| row.get(0)).unwrap();
         assert_eq!(stars, 4);
+    }
+
+    /// Two windows can open the same folder of the Swift app at the same moment.
+    #[test]
+    fn two_simultaneous_opens_of_a_swift_version_4_both_work() {
+        for _ in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("session.sqlite");
+            let conn = Connection::open(&path).unwrap();
+            migrate_with(&conn, &MIGRATIONS[..3], 3).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; ALTER TABLE session ADD COLUMN batching_mode TEXT NOT NULL DEFAULT 'plays'; PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let open = || {
+                    start.wait();
+                    Db::open_existing_at(&path).map(|_| ()).map_err(|err| err.to_string())
+                };
+                let (one, two) = (scope.spawn(open), scope.spawn(open));
+                assert_eq!((one.join().unwrap(), two.join().unwrap()), (Ok(()), Ok(())));
+            });
+        }
     }
 }

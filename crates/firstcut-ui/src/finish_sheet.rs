@@ -317,6 +317,8 @@ fn resolved_line(cell: &mut Ui, shoot: Option<&Path>, typed: &str, photos_go_her
     let resolve = if photos_go_here { resolve_folder_destination } else { resolve_destination };
     let line = match shoot.map(|shoot| resolve(shoot, typed)) {
         None => theme::secondary("A name without a path goes into the shoot folder."),
+        // The field already shows the whole path.
+        Some(Ok(path)) if path == Path::new(typed) => return,
         Some(Ok(path)) => theme::secondary(path.display().to_string()),
         Some(Err(_)) if typed.contains("..") => theme::note("A path cannot contain “..”.", theme::RED),
         Some(Err(_)) => theme::note("This is the shoot folder. Choose another folder.", theme::RED),
@@ -611,9 +613,10 @@ fn report_step(ui: &mut Ui, report: &FinishReport, ran: &[String], enter: bool, 
             ui.add(Label::new(theme::body(line.as_str())).wrap());
         }
     } else {
-        let verb = if report.was_undo { "put back" } else { "done" };
+        // Undo moves files back and deletes the copies, so one word must be true for both.
+        let (noun, verb) = if report.was_undo { ("change", "undone") } else { ("file", "done") };
         let all = done + report.failed.len() + report.skipped;
-        let files = if done == all { plural(done, "file") } else { format!("{} of {}", theme::number(done), plural(all, "file")) };
+        let files = if done == all { plural(done, noun) } else { format!("{} of {}", theme::number(done), plural(all, noun)) };
         ui.label(theme::body(format!("{files} {verb}.")));
     }
     if report.skipped > 0 {
