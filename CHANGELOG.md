@@ -48,6 +48,7 @@ sweep (§4.5) is enforced across the workspace.
   volume. Undo Finish removes a folder that the run made and that undo emptied, and leaves the
   folders that were there before. Finish into a folder inside another one, such as `Day1/Rejects`,
   takes only that folder out of the cull, and undo brings back the photos that were in it before.
+  An app that was killed in a Finish or in its undo no longer leaves such photos hidden.
 - Finish moves the files off the window thread, with progress and a Stop button. The whole run is
   logged before the first file moves, so a run that was stopped or killed can still be undone, and
   the summary screen offers Undo Last Finish after a relaunch.
