@@ -401,8 +401,11 @@ fn a_background_finish_reaches_its_report_and_the_summary_offers_the_undo() {
     assert_eq!(state.borrow().finish_stage().name(), "report");
     assert_eq!(state.borrow().photos().len(), 1);
     harness.snapshot("finish-report");
+    firstcut_engine::registry::dispatch(&mut state.borrow_mut(), "photo.select", &serde_json::json!({ "batch": 0, "index": 2 })).unwrap();
+    assert!(state.borrow().current_photo().is_none(), "the run moved this one away");
     harness.get_by_label("Done").click();
     harness.run();
+    assert!(state.borrow().current_photo().is_some(), "the cursor goes to a photo that is left");
 
     harness.get_by_label("Finish…").click();
     harness.run();

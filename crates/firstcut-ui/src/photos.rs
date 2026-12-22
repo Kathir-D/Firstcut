@@ -118,7 +118,7 @@ impl Cell {
 
 /// Moves the cursor to a photo that may live in another batch, in one registry step, so the
 /// batches between are not marked visited.
-fn select_photo(model: &mut Model, batch_index: usize, photo_index: usize) {
+pub(crate) fn select_photo(model: &mut Model, batch_index: usize, photo_index: usize) {
     let _ = dispatch(model, "photo.select", &json!({ "batch": batch_index, "index": photo_index }));
 }
 

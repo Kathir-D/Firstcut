@@ -133,8 +133,8 @@ fn info_value(field: InfoFieldJson, photo: &PhotoVm, model: &Model) -> Option<St
         InfoFieldJson::Rating => Some(rating_summary(&photo.rating, model.settings())),
         InfoFieldJson::Batch => {
             let batches = model.batches().len();
-            let size = model.current_batch().map_or(0, |batch| batch.count());
-            Some(format!("{} of {batches} · photo {} of {size}", model.current_batch_index() + 1, model.current_photo_index() + 1))
+            let (position, size) = crate::cull::place_in_batch(model);
+            Some(format!("{} of {batches} · photo {position} of {size}", model.current_batch_index() + 1))
         }
         InfoFieldJson::Histogram => None,
     }
