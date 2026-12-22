@@ -1114,7 +1114,7 @@ impl State {
             .collect();
         // A batch is named after its first photo. A visited batch that lost that photo, or got it
         // back, has a new name, and it is still a batch the user has been in.
-        let mut renamed: Vec<(u64, u32)> = Vec::new();
+        let mut renamed: Vec<(u64, u64)> = Vec::new();
         for batch in stored {
             let gone = batch.photo_ids.iter().filter(|id| !present.contains(id)).map(|id| id.0);
             let here = batch.photo_ids.iter().find(|id| present.contains(id));
@@ -1122,7 +1122,7 @@ impl State {
                 Some(row) => {
                     row.photo_ids.extend(gone);
                     if row.id != batch.id.0 {
-                        renamed.push((row.id, row.index));
+                        renamed.push((batch.id.0, row.id));
                     }
                 }
                 // Every photo left. The row waits behind the others; no screen shows it.
@@ -1134,8 +1134,8 @@ impl State {
             }
         }
         records::replace_batches(&self.db, &rows).ok()?;
-        for (id, index) in renamed {
-            records::mark_visited(&self.db, id, i64::from(index), None).ok()?;
+        for (from, to) in renamed {
+            records::rename_visited(&self.db, from, to).ok()?;
         }
         // Read back rather than trusting the outcome: the database is the source of truth, and it
         // is the only thing that knows which batches are frozen.
@@ -2616,6 +2616,7 @@ mod tests {
         assert_eq!(during.batches.len(), before.len() - 1, "a batch without photos is not listed");
         assert_eq!(during.batches[0].photo_ids, before[0].photo_ids[1..]);
         assert!(during.visited.contains(&during.batches[0].id.0), "it is still a batch the user has been in");
+        assert!(!during.visited.contains(&before[0].id.0), "its old name is not left behind");
 
         assert!(session.undo_finish().unwrap().summary.is_clean());
         session.rescan().unwrap();

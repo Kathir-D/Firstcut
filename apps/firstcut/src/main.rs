@@ -353,7 +353,7 @@ impl Shell {
         let folder = shoots.first().cloned().unwrap_or(folder);
         if let Err(err) = self.model.begin_open(&folder) {
             eprintln!("firstcut: {err}");
-            self.model.fail_open(err);
+            self.model.refuse_open(err);
             return;
         }
         let listener = self.model.session_listener();

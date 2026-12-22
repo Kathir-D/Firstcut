@@ -937,12 +937,20 @@ impl Model {
         self.batches.clear();
         self.current_batch_index = 0;
         self.current_photo_index = 0;
-        self.pending_signatures.clear();
         self.setup_pending = false;
         (self.settings.rating_mode, self.settings.batching_mode) = self.default_modes;
         self.auto_advance_override = None;
         self.catalog_revision = self.catalog_revision.saturating_add(1);
+        self.change_shoot();
+    }
+
+    /// Another shoot, or none. Work of the last one may still run, so nothing it left or still
+    /// sends may reach the next: its signatures go, and its session keeps the old batch queue. The
+    /// error queue stays: a rating file that could not be written is news in any folder.
+    fn change_shoot(&mut self) {
         self.shoot_revision = self.shoot_revision.saturating_add(1);
+        self.pending_signatures.clear();
+        self.pending_batches = Arc::default();
     }
 
     /// Re-reads the open session's snapshot into the model without another disk pass. The Finish
@@ -977,14 +985,18 @@ impl Model {
         if self.is_finish_running() {
             return Err(FINISH_RUNNING.to_string());
         }
-        let listener = SessionForwarder { errors: self.pending_errors.clone(), batches: self.pending_batches.clone(), waker: self.waker.clone() };
+        let batches = Arc::default();
+        let listener = SessionForwarder { errors: self.pending_errors.clone(), batches: Arc::clone(&batches), waker: self.waker.clone() };
         let session = Session::open_with(folder, sessions_dir, Arc::new(listener), &self.session_settings()).map_err(|err| {
             self.last_error = Some(err.to_string());
-            self.phase = Phase::Welcome;
+            // A folder that does not open must not close a good shoot.
+            if self.session.is_none() {
+                self.phase = Phase::Welcome;
+            }
             err.to_string()
         })?;
-        self.shoot_revision = self.shoot_revision.saturating_add(1);
-        self.pending_signatures.clear();
+        self.change_shoot();
+        self.pending_batches = batches;
         self.folder = Some(folder.to_path_buf());
         self.folder_name = folder.file_name().map_or_else(|| folder.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
         self.sessions_dir = Some(sessions_dir.to_path_buf());
@@ -1009,9 +1021,7 @@ impl Model {
         // Commit only after the placeholder is in hand: a bad folder must not close a good shoot.
         self.close_session();
         self.session = None;
-        // Signatures of a scan the user did not wait for belong to that folder, not to this one.
-        self.pending_signatures.clear();
-        self.shoot_revision = self.shoot_revision.saturating_add(1);
+        self.change_shoot();
         let id = meta.id;
         self.folder = Some(folder.to_path_buf());
         self.folder_name = folder.file_name().map_or_else(|| folder.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
@@ -1032,6 +1042,11 @@ impl Model {
     pub fn finish_open(&mut self, session: Session) {
         self.load_session(session);
         self.refresh_recents();
+    }
+
+    /// The folder could not even start to open. The shoot on screen stays, with the reason.
+    pub fn refuse_open(&mut self, message: String) {
+        self.last_error = Some(message);
     }
 
     /// The scan failed after the placeholder painted: back to Welcome, with the reason kept.
@@ -1667,10 +1682,12 @@ impl Model {
         true
     }
 
-    /// Moves the cursor to a change's batch and photo if both still exist (a change whose batch
-    /// was re-batched away is still reverted; the cursor simply stays put).
+    /// Moves the cursor to a change's photo. Its batch may have another name by now, so the photo
+    /// decides. A photo that left the folder is still reverted; the cursor simply stays put.
     fn navigate_to(&mut self, photo: PhotoId, batch: BatchId) {
-        let Some(position) = self.batches.iter().position(|b| b.id == batch) else { return };
+        let holds = |b: &BatchVm| b.photo_ids.contains(&photo);
+        let named = self.batches.iter().position(|b| b.id == batch && holds(b));
+        let Some(position) = named.or_else(|| self.batches.iter().position(holds)) else { return };
         let Some(batch_vm) = self.batches.get(position).cloned() else { return };
         let Some(within) = batch_position_of(&batch_vm, photo) else { return };
         let batch_changed = position != self.current_batch_index;
@@ -2596,5 +2613,39 @@ mod tests {
         assert_eq!(model.current_photo_id(), Some(cursor), "the cursor follows its photograph by id");
         assert!(model.catalog_revision() > revision, "the decode bank must see a catalog change");
         assert_eq!(model.shoot_revision(), shoot, "a rescan keeps the pictures that are already on screen");
+    }
+
+    /// The signature worker of a folder can finish after the user opened the next one. Its batches
+    /// replaced the open folder's, with photos that are not there.
+    #[test]
+    fn late_batches_of_the_last_folder_never_reach_the_next_one() {
+        let sessions = tempfile::tempdir().unwrap();
+        let (first, second) = (shoot_of(4), shoot_of(2));
+        let mut model = Model::new();
+        model.begin_open(first.path()).unwrap();
+        let late = model.session_listener();
+        model.open_folder_in(first.path(), sessions.path()).unwrap();
+        let old: Vec<PhotoId> = model.photos().iter().map(|photo| photo.meta.id).collect();
+        let stale = || vec![Batch { id: batch_id(old[0]), index: 0, photo_ids: old.clone(), provisional: true }];
+
+        // Queued before the change, by the session that is open now, and after it, by a late thread.
+        model.pending_batches.lock().unwrap().push(stale());
+        model.open_folder_in(second.path(), sessions.path()).unwrap();
+        late.batches_changed(stale());
+        model.drain_session_messages();
+        assert_eq!(model.batches().iter().map(BatchVm::count).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_open_leaves_the_open_shoot_alone() {
+        let sessions = tempfile::tempdir().unwrap();
+        let (good, empty) = (shoot_of(3), tempfile::tempdir().unwrap());
+        let mut model = Model::new();
+        model.open_folder_in(good.path(), sessions.path()).unwrap();
+        let error = model.begin_open(empty.path()).unwrap_err();
+        model.refuse_open(error);
+        assert!(model.open_folder_in(&empty.path().join("gone"), sessions.path()).is_err());
+        assert_eq!((model.phase(), model.photos().len(), model.folder()), (Phase::Culling, 3, Some(good.path())));
+        assert!(model.last_error().is_some());
     }
 }

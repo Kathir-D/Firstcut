@@ -612,7 +612,9 @@ impl CullScreen {
                     run = Some(("file.open", None));
                 }
                 row.add_space(6.0);
-                let (index, count) = (model.current_batch_index(), model.batches().len());
+                // In the overview the arrows move the selection, so the toolbar tells about that batch.
+                let index = if self.view == ScreenView::Batches { self.overview.selected } else { model.current_batch_index() };
+                let count = model.batches().len();
                 if theme::icon_button(row, icon::PREVIOUS, "Previous batch", key(model, "batch.previous", None).as_deref(), None, ready && index > 0)
                     .clicked()
                 {
@@ -789,7 +791,7 @@ impl CullScreen {
                         row.label(theme::secondary(theme::chord_text(row.ctx(), &chord)));
                     }
                     row.add_space(8.0);
-                    if theme::button(row, "Open Path…", Emphasis::Plain, true).clicked() {
+                    if theme::button(row, "Open Path…", Emphasis::Quiet, true).clicked() {
                         self.open_path.visible = true;
                     }
                 });

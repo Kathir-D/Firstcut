@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use firstcut_types::{BatchingMode, effective_time_ms};
+use firstcut_types::{BatchingMode, effective_time_ms, time_is_fallback};
 
 use super::signals::PairSignals;
 use super::visual::distance;
@@ -104,7 +104,11 @@ fn boundary<'a, P>(left: &Batch, right: &Batch, by_id: &HashMap<PhotoId, &'a P>)
 }
 
 fn same_play<P: Photo>(left: &P, right: &P, sigs: &HashMap<PhotoId, VisualSig>, play: PlayParams) -> bool {
-    // No time, no claim: two bursts with an unknown gap stay apart.
+    // No time, no claim: two bursts with an unknown gap stay apart. A file date is a guess, and a
+    // copy gives a whole card one minute, so it joins nothing either (REV-63).
+    if time_is_fallback(left) || time_is_fallback(right) {
+        return false;
+    }
     let (Some(end), Some(start)) = (effective_time_ms(left), effective_time_ms(right)) else {
         return false;
     };
@@ -218,5 +222,14 @@ mod tests {
     #[test]
     fn an_empty_shoot_has_no_plays() {
         assert!(merge(&[], &[], &[]).is_empty());
+    }
+
+    /// Twenty copies on a card can carry file dates a few seconds apart. That is no play.
+    #[test]
+    fn a_file_date_joins_nothing() {
+        let (photos, bursts) = two_bursts(8_000);
+        assert_eq!(merge(&photos, &bursts, &[]).len(), 1, "real capture times this close are one play");
+        let dated: Vec<MockPhoto> = photos.into_iter().map(|photo| MockPhoto { mtime_ms: photo.capture_ms, capture_ms: None, ..photo }).collect();
+        assert_eq!(merge(&dated, &bursts, &[]).len(), 2);
     }
 }

@@ -186,6 +186,7 @@ fn the_overview_shows_every_batch_and_return_opens_one() {
     window.key_press(Key::Num5);
     window.run();
     assert_eq!(app.batch(), 1, "looking at the list does not enter a batch");
+    assert!(window.query_by_label("Batch 4 of 5").is_some(), "the toolbar tells about the selected batch");
     assert_eq!(app.visited(), [true, true, false, false, false]);
     assert_eq!(app.model.borrow().rated_count(), 1, "5 rated nothing behind the overview");
     assert!(!app.item("5 Stars").enabled);

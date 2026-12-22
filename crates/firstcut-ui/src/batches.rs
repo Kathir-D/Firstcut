@@ -9,13 +9,13 @@ use serde_json::json;
 use crate::FrameImages;
 use crate::cull::{CullScreen, ScreenView};
 use crate::inspector::clock_time;
-use crate::theme::{self, Emphasis, icon};
+use crate::theme::{self, Emphasis};
 
 const GAP: f32 = 16.0;
 /// The wanted width of a cover. The thumbnail is 256 pixels, so it stays sharp enough here.
 const COVER: f32 = 168.0;
 /// Two lines below the cover: the batch and its time, then its photos.
-const CAPTION: f32 = 44.0;
+const CAPTION: f32 = 38.0;
 
 /// The overview's own state. Its selection moves without entering a batch: entering marks the
 /// batch as seen, and a look at the list must not do that.
@@ -125,6 +125,8 @@ impl CullScreen {
         let mut chosen = None;
         let mut covers = Vec::new();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.background)).show(ui, |panel| {
+            // A shadow over a photo at the edge would change how light it looks.
+            panel.spacing_mut().scroll.fade.strength = 0.0;
             let area = panel.max_rect();
             self.photo_area = Some(area);
             let inner = area.width() - GAP * 2.0;
@@ -200,9 +202,9 @@ impl CullScreen {
         if let Some(time) = &cell.time {
             painter.text(pos2(place.right(), line(0.0)), Align2::RIGHT_CENTER, time, small.clone(), quiet);
         }
-        painter.text(pos2(place.left(), line(1.0)), Align2::LEFT_CENTER, &cell.photos, small, quiet);
+        painter.text(pos2(place.left(), line(1.0)), Align2::LEFT_CENTER, &cell.photos, small.clone(), quiet);
         if cell.seen {
-            painter.text(pos2(place.right(), line(1.0)), Align2::RIGHT_CENTER, icon::CHECK, theme::icon_font(13.0), quiet);
+            painter.text(pos2(place.right(), line(1.0)), Align2::RIGHT_CENTER, "Opened", small.clone(), quiet);
         }
         let state = if cell.seen { "opened" } else { "not opened" };
         response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, format!("Batch {}, {}, {state}", cell.number, cell.photos)));

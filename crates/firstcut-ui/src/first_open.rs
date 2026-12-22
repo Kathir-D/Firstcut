@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::theme::{self, Emphasis};
 
 /// As wide as "Rate with", so the labels start under the title.
-const LABEL: f32 = 64.0;
+const LABEL: f32 = 57.0;
 
 /// The two choices before Continue. They start from the defaults in Settings.
 #[derive(Default)]
@@ -51,8 +51,11 @@ impl FirstOpen {
                     rating = if index == 1 { RatingMode::KeepNotKeep } else { RatingMode::Stars };
                 }
                 let hint = match rating {
-                    RatingMode::Stars => "Give each photo 1 to 5 stars.",
-                    RatingMode::KeepNotKeep => "One key marks a photo as a keep.",
+                    RatingMode::Stars => "Give each photo 1 to 5 stars.".to_string(),
+                    RatingMode::KeepNotKeep => match model.keymap().primary_chord("keep.toggle", None, rating) {
+                        Some(chord) => format!("Press {} to keep a photo.", theme::chord_text(cell.ctx(), &chord)),
+                        None => "Keep a photo, or leave it.".to_string(),
+                    },
                 };
                 cell.add(Label::new(theme::secondary(hint)).wrap());
             });

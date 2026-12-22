@@ -23,9 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::batch::signals::{Decision, FrameIntervals, PairSignals, Thresholds};
 use crate::order;
 pub use eval::{BoundaryMetrics, GroundTruth, evaluate_boundaries, evaluate_names};
-use firstcut_types::effective_time_ms;
 pub use firstcut_types::{BatchId, PhotoId, batch_id, fnv1a64, fold_to_i64, photo_id};
 pub use firstcut_types::{BatchingMode, Photo};
+use firstcut_types::{effective_time_ms, time_is_fallback};
 pub use fixture::{FileKind, PhotoMeta, RawFormat, TimeSource};
 pub use plays::{PlayParams, batch_mode};
 pub use visual::{VisualSig, distance, visual_sig};
@@ -245,7 +245,7 @@ pub fn batch_with<P: Photo>(photos: &[P], sigs: &HashMap<PhotoId, VisualSig>, fr
     }
 
     let mut batches = assemble(&seq, &splits, &verdicts);
-    apply_single_grouping(&mut batches, &seq, &params);
+    apply_single_grouping(&mut batches, &seq, &params, &locks.forced_split);
 
     BatchOutcome { batches, verdicts, order: indices.iter().filter_map(|&i| photos.get(i).map(|p| p.id())).collect(), params }
 }
@@ -441,8 +441,9 @@ fn assemble<P: Photo>(seq: &[&P], splits: &[bool], verdicts: &[BoundaryVerdict])
 /// happened to be broken up, and culling them apart costs the user a keypress per frame.
 ///
 /// On by default with a 5 s window (owner's decision, todo.md §2); `single_group_window_ms = 0`
-/// turns it off.
-fn apply_single_grouping<P: Photo>(batches: &mut Vec<Batch>, seq: &[&P], params: &BatchParams) {
+/// turns it off. `locked` marks the first photo after an edge of a visited batch: no group crosses
+/// one, or a Finish that leaves one photo in each of two visited batches joins them for good.
+fn apply_single_grouping<P: Photo>(batches: &mut Vec<Batch>, seq: &[&P], params: &BatchParams, locked: &[bool]) {
     if params.single_group_window_ms <= 0 {
         return;
     }
@@ -453,10 +454,15 @@ fn apply_single_grouping<P: Photo>(batches: &mut Vec<Batch>, seq: &[&P], params:
     let mut pending: Option<(Batch, bool)> = None;
     let mut positions: Option<HashMap<PhotoId, usize>> = None;
 
+    let mut start = 0usize;
     for batch in batches.drain(..) {
         let started_as_single = batch.photo_ids.len() == 1;
+        let open = !locked.get(start).copied().unwrap_or(false);
+        start += batch.photo_ids.len();
         match pending.take() {
-            Some((mut prev, prev_single)) if started_as_single && prev_single && singles_close(&prev, &batch, seq, &mut positions, params) => {
+            Some((mut prev, prev_single))
+                if started_as_single && prev_single && open && singles_close(&prev, &batch, seq, &mut positions, params) =>
+            {
                 // Either half being provisional makes the merged batch provisional: the post-pass
                 // has just overridden a boundary the ambiguous zone left open, and reporting
                 // `false` would let the app treat the result as settled.
@@ -504,7 +510,7 @@ fn singles_close<P: Photo>(a: &Batch, b: &Batch, seq: &[&P], positions: &mut Opt
     // never share a batch (§5.1), a portrait and a landscape frame are not the same moment (§5.2),
     // and a file-system timestamp is a guess that must never merge anything (REV-63), so only a
     // real capture time counts.
-    if a.camera_serial() != b.camera_serial() || a.orientation() != b.orientation() {
+    if a.camera_serial() != b.camera_serial() || a.orientation() != b.orientation() || time_is_fallback(*a) || time_is_fallback(*b) {
         return false;
     }
     match (a.capture_unix_ms(), b.capture_unix_ms()) {
@@ -742,6 +748,18 @@ mod tests {
         assert!(v.provisional, "an ambiguous boundary can still change");
         assert!(!v.split, "but the score did not split it");
         assert!(out.batches[0].provisional, "and the batch says so");
+    }
+
+    /// A Finish can leave one photo in each of two visited batches. Grouping them would survive the
+    /// undo, and the user would find two plays in one batch.
+    #[test]
+    fn single_photos_of_visited_batches_are_never_grouped() {
+        let photos = [MockPhoto::frame(0, 0), MockPhoto::frame(1, 3_000), MockPhoto::frame(2, 60_000)];
+        assert_eq!(batch(&photos, &no_sigs(), &[]).len(), 2, "unvisited singles this close are one batch");
+        for visited in [0, 1] {
+            let frozen = [Batch { id: batch_id(PhotoId(visited)), index: 0, photo_ids: vec![PhotoId(visited)], provisional: false }];
+            assert_eq!(batch(&photos, &no_sigs(), &frozen).len(), 3);
+        }
     }
 
     #[test]

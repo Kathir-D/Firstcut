@@ -349,6 +349,10 @@ impl firstcut_types::Photo for PhotoMeta {
     fn file_mtime_ms(&self) -> Option<i64> {
         None
     }
+    /// The scan puts a file date in `capture_time` when the camera wrote none, and marks it.
+    fn time_source_is_fallback(&self) -> bool {
+        self.capture_time.as_ref().is_some_and(|time| time.source == TimeSource::FileModified)
+    }
     fn shutter_count(&self) -> Option<u64> {
         self.shutter_count
     }

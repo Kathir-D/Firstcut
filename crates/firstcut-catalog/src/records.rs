@@ -823,6 +823,14 @@ pub fn mark_visited(db: &Db, batch_id: u64, batch_index: i64, last_photo_id: Opt
     Ok(())
 }
 
+/// Moves a visited batch to a new id, with the photo the user was on. A batch is named after its
+/// first photo, so it gets a new name when that photo leaves the folder.
+pub fn rename_visited(db: &Db, from: u64, to: u64) -> Result<()> {
+    let ids = rusqlite::params![id_to_i64(from), id_to_i64(to)];
+    db.conn().execute("UPDATE OR REPLACE visited SET batch_id = ?2 WHERE batch_id = ?1", ids)?;
+    Ok(())
+}
+
 pub fn set_visited_last_photo(db: &Db, batch_id: u64, photo_id: u64) -> Result<()> {
     db.conn().execute("UPDATE visited SET last_photo_id = ?2 WHERE batch_id = ?1", rusqlite::params![id_to_i64(batch_id), id_to_i64(photo_id)])?;
     Ok(())

@@ -10,7 +10,7 @@ use egui::vec2;
 use crate::cull::list_row;
 use crate::theme::{self, Emphasis};
 
-const SUGGESTIONS: usize = 5;
+const SUGGESTIONS: usize = 4;
 const SUGGESTION_ROW: f32 = 28.0;
 
 #[derive(Default)]
@@ -53,9 +53,10 @@ impl OpenPath {
                 list.spacing_mut().item_spacing.y = 0.0;
                 if let Some(problem) = self.problem {
                     list.label(theme::note(problem, theme::RED));
-                    return;
+                    list.add_space(4.0);
                 }
-                for folder in &self.found {
+                // The message takes the place of one row.
+                for folder in self.found.iter().take(SUGGESTIONS - usize::from(self.problem.is_some())) {
                     let name = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                     if list_row(list, SUGGESTION_ROW, &name, None, "").clicked() {
                         chosen = Some(folder.clone());
