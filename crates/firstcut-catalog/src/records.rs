@@ -765,6 +765,15 @@ pub fn file_ops(db: &Db, finish_id: i64) -> Result<Vec<FileOpRow>> {
 }
 
 /// The most recent Finish run, i.e. the one `undo_finish` would reverse.
+/// The old path of every file that a Finish run moved away and that no undo has put back. A row
+/// that is only planned counts too: a killed run can have moved its file.
+pub fn sources_moved_by_finish(db: &Db) -> Result<Vec<String>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare("SELECT src FROM file_ops WHERE kind IN ('move', 'trash') AND status IN ('done', ?1)")?;
+    let rows = stmt.query_map([FILE_OP_PLANNED], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn last_finish_id(db: &Db) -> Result<Option<i64>> {
     let conn = db.conn();
     let id = conn.query_row("SELECT MAX(finish_id) FROM file_ops", [], |row| row.get::<_, Option<i64>>(0))?;

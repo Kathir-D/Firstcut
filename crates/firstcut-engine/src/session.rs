@@ -726,7 +726,13 @@ impl Session {
     fn apply_history(&self, pick: fn(&Db) -> firstcut_catalog::Result<Vec<HistoryEntry>>, undoing: bool) -> Vec<Change> {
         let entries = {
             let state = self.state();
-            pick(&state.db).unwrap_or_default()
+            let entries = pick(&state.db).unwrap_or_default();
+            // The user cannot see these photos, and their sidecars moved with them. The step stays
+            // in the history, so it is there again after Undo Finish.
+            if self.finish_took_one_of(&state, &entries) {
+                return Vec::new();
+            }
+            entries
         };
         let mut changes = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -736,6 +742,19 @@ impl Session {
             }
         }
         changes
+    }
+
+    /// Whether a Finish run moved one of these photos out of the shoot, and it is still away.
+    fn finish_took_one_of(&self, state: &State, entries: &[HistoryEntry]) -> bool {
+        let away: Vec<u64> = entries.iter().map(|entry| entry.photo_id).filter(|id| !state.order.contains(&PhotoId(*id))).collect();
+        if away.is_empty() {
+            return false;
+        }
+        let taken = records::sources_moved_by_finish(&state.db).unwrap_or_default();
+        records::photos_in_order(&state.db).unwrap_or_default().iter().filter(|row| away.contains(&row.id)).any(|row| {
+            let path = self.folder.join(&row.rel_path);
+            taken.iter().any(|src| Path::new(src) == path)
+        })
     }
 
     fn apply_history_entry(&self, entry: HistoryEntry, undoing: bool) -> Option<Change> {
@@ -849,7 +868,10 @@ impl Session {
     fn queue_sidecar(&self, photo: PhotoId, values: &firstcut_xmp::xmp::document::XmpValues) {
         let rel = {
             let state = self.state();
+            // `photos` still knows a photo that left the folder; `order` does not. A sidecar for one
+            // would be a stray file, and it would be in the way when Undo Finish brings its own back.
             let wanted = state.xmp.write_sidecars
+                && state.order.contains(&photo)
                 && state
                     .photos
                     .get(&photo.0)
@@ -2776,6 +2798,54 @@ mod tests {
         let after = session.snapshot();
         assert_eq!(after.batches, before.iter().map(|b| Batch { provisional: false, ..b.clone() }).collect::<Vec<_>>());
         assert!(before.iter().all(|batch| after.visited.contains(&batch.id.0)));
+    }
+
+    #[test]
+    fn undo_after_a_finish_leaves_the_ratings_of_the_moved_photos_alone() {
+        let folder = six_jpegs();
+        let sessions = tempfile::tempdir().unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        let ids: Vec<PhotoId> = session.snapshot().batches.iter().flat_map(|batch| batch.photo_ids.clone()).collect();
+        session.set_rating(ids[0], Rating::stars(5)).unwrap();
+        session.set_rating(ids[1], Rating::stars(5)).unwrap();
+        session.set_rating(ids[1], Rating::stars(3)).unwrap();
+        session.flush();
+        let before = names(folder.path());
+        assert!(session.execute_finish(&session.plan_finish(&subfolder_options("_Not kept")).unwrap()).unwrap().summary.is_clean());
+        let finished = names(folder.path());
+
+        assert!(session.undo_step().is_empty(), "the newest change is of a photo that Finish moved");
+        session.flush();
+        assert_eq!(names(folder.path()), finished, "no stray sidecar");
+        // A rating made after the run can still be undone.
+        session.set_rating(ids[0], Rating::stars(4)).unwrap();
+        assert_eq!(session.undo_step().len(), 1);
+        assert!(session.undo_step().is_empty());
+
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert_eq!(names(folder.path()), before);
+        let undone = session.undo_step();
+        assert_eq!(undone.first().map(|change| (change.photo, change.after)), Some((ids[1], Rating::stars(5))));
+    }
+
+    #[test]
+    fn undo_of_a_photo_that_was_deleted_elsewhere_writes_no_sidecar() {
+        let folder = six_jpegs();
+        let sessions = tempfile::tempdir().unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        let ids: Vec<PhotoId> = session.snapshot().batches.iter().flat_map(|batch| batch.photo_ids.clone()).collect();
+        session.set_rating(ids[0], Rating::stars(5)).unwrap();
+        session.set_rating(ids[1], Rating::stars(5)).unwrap();
+        session.flush();
+        for name in ["IMG_0002.JPG", "IMG_0002.xmp"] {
+            fs::remove_file(folder.path().join(name)).unwrap();
+        }
+        session.rescan().unwrap();
+        let before = names(folder.path());
+        assert_eq!(session.undo_step().len(), 1, "it does not block the changes before it");
+        session.flush();
+        assert_eq!(names(folder.path()), before);
+        assert_eq!(session.undo_step().first().map(|change| change.photo), Some(ids[0]));
     }
 
     fn subfolder_options(name: &str) -> firstcut_fileops::FinishOptions {
