@@ -3379,16 +3379,19 @@ mod tests {
         let run = session.execute_finish(&session.plan_finish(&subfolder_options("Mine")).unwrap()).unwrap();
         rewind(&session, &run, "Mine", records::FILE_OP_PLANNED);
         let marker = folder.path().join("Mine").join(firstcut_meta::meta::FINISH_MARKER);
+        // Only the lock stays: Windows does not let another open rename a database that is in use.
         let lock = session.hold_finish_lock().unwrap();
+        drop(session);
         // The files change while a run works, and the database file gets another name with them.
         fs::copy(folder.path().join("IMG_0002.JPG"), folder.path().join("IMG_0007.JPG")).unwrap();
-        drop(Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap());
+        let rows = |session: &Session| records::file_ops(&session.state().db, run.finish_id).unwrap().len();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
         assert!(marker.exists());
-        assert!(!records::file_ops(&session.state().db, run.finish_id).unwrap().is_empty());
-        drop(lock);
-        drop(Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap());
+        assert!(rows(&session) > 0);
+        drop((session, lock));
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
         assert!(!marker.exists());
-        assert!(records::file_ops(&session.state().db, run.finish_id).unwrap().is_empty());
+        assert_eq!(rows(&session), 0);
     }
 
     /// The day folder is opened on its own, and as a part of the whole shoot. Both finish into it.
