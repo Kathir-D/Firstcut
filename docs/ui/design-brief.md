@@ -81,7 +81,7 @@ Nothing is smaller than 12, except inside a key cap. macOS uses 13 for body text
   file operation. Colour labels use their own five colours.
 - The selected photo has a gray plate, not a colour.
 - **Overlays.** Focus points are white with a dark outline. Clipped highlights are red and clipped
-  shadows are blue, as in Lightroom and Capture One. They fill the clipped area inside the photo. A
+  shadows are blue, as in Lightroom and Capture One. They mark each clipped pixel inside the photo. A
   reject is a cross outside the photo, so the two do not look the same.
 - **Keyboard focus** is a light gray outline of 1.5 points around the control.
 
@@ -136,6 +136,8 @@ has it too.
 **Loupe.** The photo and nothing on top of it. Overlays appear only when the user turns them on.
 
 **Zoom and sharpness.** Z, or a click, goes to 100% (one photo pixel on one screen pixel) and back.
+A click zooms at the pointer. Z zooms at the camera's focus point, or at the centre when the file has
+none, because the focus is what the user checks at 100%.
 The scroll wheel zooms at the pointer and a drag moves the photo. "Keep zoom on next photo" holds
 the zoom and the place, so the user can compare eyes from frame to frame. The status line shows the
 zoom in percent when it is not "fit". If only a soft preview is ready, the status line says "Loading
@@ -143,7 +145,8 @@ full detail…" after a quarter of a second, so nobody judges sharpness on a sof
 
 **Status line.** Left: file name and exposure. Centre: the rating of the current photo, or
 "Unrated". Right: the position in the batch and the counts of the shoot. A photo with a pick and
-no rating counts as "picked", not as "unrated". It replaces the black box
+no rating counts as "picked", not as "unrated". Photos below a keep are one count in the user's own
+unit: "3 under 4 stars". A narrow window drops the counts, then the aperture, then the ISO. It replaces the black box
 that covered the photo. H still shows and hides the counts.
 
 **Filmstrip.** Each frame keeps its own shape. The gaps are equal. A thin line separates two

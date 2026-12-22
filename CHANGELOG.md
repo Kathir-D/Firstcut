@@ -53,7 +53,8 @@ sweep (§4.5) is enforced across the workspace.
   tells photos, paired files and `.xmp` files apart.
 - The Info panel shows the fields chosen in Settings, histogram first. A Debug HUD shows
   frame times, the decode queue, the cache and memory. Cells show ratings as Finish reads
-  them and mark rejects. Z and a trackpad pinch zoom to 1:1.
+  them and mark rejects. Z zooms to 1:1 at the camera's focus point, and a trackpad pinch at the
+  pointer. The clipping overlay marks each clipped screen pixel.
 - A new look for every screen, by the rules in `docs/ui/design-brief.md`: one type scale, neutral
   grays beside the photo, real icons and stars, and colour only where it means something. On
   macOS the menus are in the system menu bar and the toolbar is the window's title bar. The

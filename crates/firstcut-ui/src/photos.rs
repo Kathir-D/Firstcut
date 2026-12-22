@@ -34,6 +34,8 @@ const STRIP_GAP: f32 = 8.0;
 /// Two batches are this far apart, with a thin line in the middle.
 const STRIP_BATCH_GAP: f32 = 24.0;
 const PLATE_MARGIN: f32 = 4.0;
+/// About the longest edge of the clipping mask, in marks.
+const CLIP_MASK_EDGE: f32 = 2048.0;
 
 const GRID_GAP: f32 = 16.0;
 /// The row under a grid frame: the name on the left, the marks on the right.
@@ -55,13 +57,39 @@ const LOADING_NOTE: Duration = Duration::from_millis(250);
 pub(crate) struct Textures {
     map: HashMap<TextureKey, TextureHandle>,
     order: VecDeque<TextureKey>,
+    /// The clipping mask of the photo in the loupe, made again only when what it shows changes.
+    clipping: Option<(ClipKey, TextureHandle)>,
 }
+
+/// The photo, its decoded pixels (address and size), the two thresholds and the stride.
+type ClipKey = (u64, usize, [usize; 2], [u8; 2], usize);
 
 impl Textures {
     /// The texture for these pixels, uploaded once and marked as painted now.
     fn paint(&mut self, ctx: &egui::Context, id: u64, pixels: &Arc<egui::ColorImage>) -> egui::TextureId {
         touch_texture(&mut self.order, (id, pixels.size));
         load_texture(&mut self.map, ctx, id, pixels).id()
+    }
+
+    /// Draws the clipping marks of `pixels` over the frame at `image`.
+    fn paint_clipping(&mut self, painter: &egui::Painter, image: Rect, (id, pixels): (u64, &Arc<egui::ColorImage>), shadow: f64, highlight: f64) {
+        let byte = |threshold: f64| (threshold.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let (low, high) = (byte(shadow), byte(highlight));
+        let [width, height] = pixels.size;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let stride = clip_stride(width.max(height), image.width().max(image.height()) * painter.ctx().pixels_per_point());
+        let key: ClipKey = (id, Arc::as_ptr(pixels) as usize, pixels.size, [low, high], stride);
+        if self.clipping.as_ref().is_none_or(|(made, _)| *made != key) {
+            let mask = clip_mask(pixels, low, high, stride);
+            self.clipping = Some((key, painter.ctx().load_texture("clipping", mask, egui::TextureOptions::NEAREST)));
+        }
+        let Some((_, texture)) = &self.clipping else { return };
+        // The last mark of a row can reach past the photo's edge by part of a stride.
+        let [columns, rows] = texture.size();
+        let end = pos2(width as f32 / (columns * stride) as f32, height as f32 / (rows * stride) as f32);
+        painter.image(texture.id(), image, Rect::from_min_max(pos2(0.0, 0.0), end), Color32::WHITE);
     }
 
     /// Photos that left the shoot no longer need their GPU memory; a rescan can drop hundreds.
@@ -141,6 +169,9 @@ fn failed_mark(painter: &egui::Painter, id: PhotoId, place: Rect, images: &Frame
 /// The decoder's reason without the path in front of it: the line below the photo names the file.
 fn failure_reason(message: &str, file_name: &str) -> String {
     let reason = message.rsplit_once(&format!("{file_name}: ")).map_or(message, |(_, reason)| reason);
+    if reason == "has no embedded JPEG to display" {
+        return "The file has no preview that Firstcut can show. It can be damaged or incomplete.".to_string();
+    }
     match reason.strip_prefix("has ") {
         Some(rest) => theme::sentence(&format!("the file has {rest}")),
         None => theme::sentence(reason),
@@ -290,6 +321,8 @@ impl CullScreen {
             let pitch = box_height + GRID_CAPTION + 8.0;
             let rows = cells.len().div_ceil(columns);
             let total = GRID_GAP * 2.0 + pitch * rows as f32;
+            // More rows below: the bar says so before the pointer is over the grid.
+            panel.spacing_mut().scroll.dormant_handle_opacity = 0.5;
             let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
             if follow && let Some(at) = cells.iter().position(|cell| Some(cell.id) == current_id) {
                 let middle = GRID_GAP + pitch * ((at / columns) as f32 + 0.5);
@@ -405,7 +438,9 @@ impl CullScreen {
             if std::mem::take(&mut self.zoom_to_native)
                 && let Some(target) = native_zoom(sensor_edge, longest, panel.ctx().pixels_per_point())
             {
-                self.pan = zoom_anchor(self.pan, Vec2::ZERO, self.zoom, target);
+                let fit = cells.iter().zip(&fits).find(|(cell, _)| Some(cell.id) == current_id).map(|(_, fit)| *fit);
+                let focus = model.current_photo().and_then(focus_of).zip(fit);
+                self.pan = focus.map_or(Vec2::ZERO, |(focus, fit)| pan_to(focus, fit * target, vec2(area.width() / panes, room.y)));
                 self.zoom = target;
             }
             for (position, (cell, fit)) in cells.iter().zip(&fits).enumerate() {
@@ -524,7 +559,7 @@ impl CullScreen {
             if std::mem::take(&mut self.zoom_to_native)
                 && let Some(target) = native
             {
-                self.pan = zoom_anchor(self.pan, Vec2::ZERO, self.zoom, target);
+                self.pan = model.current_photo().and_then(focus_of).map_or(Vec2::ZERO, |focus| pan_to(focus, fit * target, available.size()));
                 self.zoom = target;
             }
             let display = fit * self.zoom;
@@ -541,7 +576,8 @@ impl CullScreen {
             }
             if self.clipping_overlay {
                 let viewer = model.viewer_settings();
-                draw_clipping_overlay(panel.painter(), rect, pixels, viewer.clipping_shadow_threshold, viewer.clipping_highlight_threshold);
+                let (shadow, highlight) = (viewer.clipping_shadow_threshold, viewer.clipping_highlight_threshold);
+                self.textures.paint_clipping(panel.painter(), rect, (id.0, pixels), shadow, highlight);
             }
 
             let response = panel.allocate_rect(rect, Sense::click_and_drag());
@@ -698,6 +734,21 @@ fn orientation_swaps(orientation: u8) -> bool {
     matches!(orientation, 5..=8)
 }
 
+/// The middle of what the camera focused on, in display orientation (0 to 1), or `None` when the
+/// file does not say.
+fn focus_of(photo: &PhotoVm) -> Option<(f32, f32)> {
+    let points = photo.meta.af.as_ref()?.points.iter().filter(|point| point.in_focus);
+    let (count, x, y) = points.fold((0.0f32, 0.0, 0.0), |(count, x, y), point| (count + 1.0, x + point.x, y + point.y));
+    (count > 0.0).then(|| map_orientation(x / count, y / count, photo.meta.orientation))
+}
+
+/// The pan that brings the point `at` (0 to 1) of a frame drawn at `display` size to the middle of
+/// the pane, but never so far that the pane shows space beside the frame.
+fn pan_to(at: (f32, f32), display: Vec2, pane: Vec2) -> Vec2 {
+    let slack = ((display - pane) / 2.0).max(Vec2::ZERO);
+    vec2((0.5 - at.0) * display.x, (0.5 - at.1) * display.y).clamp(-slack, slack)
+}
+
 /// Draws the camera's in-focus AF points, mapped through orientation. Points the camera did not
 /// report as in focus stay undrawn: the overlay's claim is "here is what it focused on".
 fn draw_af_overlay(painter: &egui::Painter, image: Rect, photo: &PhotoVm) {
@@ -715,49 +766,31 @@ fn draw_af_overlay(painter: &egui::Painter, image: Rect, photo: &PhotoVm) {
     }
 }
 
-/// v1's clipping overlay: red where a channel is at the highlight threshold, blue where the
-/// frame is crushed to shadow. Sampling is capped so a 6000 px frame cannot cost more than a
-/// coarse grid of checks per paint.
-fn draw_clipping_overlay(painter: &egui::Painter, image: Rect, pixels: &egui::ColorImage, shadow: f64, highlight: f64) {
-    let low = (shadow.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let high = (highlight.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let [width, height] = [pixels.width(), pixels.height()];
-    if width == 0 || height == 0 {
-        return;
-    }
-    let stride = (width.max(height) / 400).max(1);
-    let clipped = painter.with_clip_rect(image);
-    // Cells meet on whole physical pixels, so no seam or double-covered line shows between them.
-    let ppp = painter.ctx().pixels_per_point();
-    let snap = |at: f32| (at * ppp).round() / ppp;
-    let left = |x: usize| snap(image.left() + x.min(width) as f32 / width as f32 * image.width());
-    let top = |y: usize| snap(image.top() + y.min(height) as f32 / height as f32 * image.height());
-    let fill = |mark: Clip, from: usize, to: usize, y: usize| {
-        let color = match mark {
-            Clip::Highlight => Color32::from_rgba_unmultiplied(255, 60, 60, 210),
-            Clip::Shadow => Color32::from_rgba_unmultiplied(70, 130, 255, 210),
-        };
-        clipped.rect_filled(Rect::from_min_max(pos2(left(from), top(y)), pos2(left(to), top(y + stride))), 0.0, color);
-    };
-    for y in (0..height).step_by(stride) {
-        // Neighbours with the same mark are one rectangle.
-        let mut run: Option<(Clip, usize)> = None;
-        for x in (0..width).step_by(stride) {
-            let mark = pixels.pixels.get(y * width + x).and_then(|pixel| {
-                let [r, g, b, _] = pixel.to_array();
-                clip_marks(r, g, b, low, high)
-            });
-            if run.map(|(mark, _)| mark) != mark {
-                if let Some((mark, from)) = run {
-                    fill(mark, from, x, y);
-                }
-                run = mark.map(|mark| (mark, x));
+/// The clipping overlay: red where a channel is at the highlight threshold, blue where the frame
+/// is crushed to shadow. One pixel of `pixels` in every `stride` is tested, and the cells that are
+/// not clipped stay clear.
+fn clip_mask(pixels: &egui::ColorImage, low: u8, high: u8, stride: usize) -> egui::ColorImage {
+    let stride = stride.max(1);
+    let size = [pixels.width().div_ceil(stride), pixels.height().div_ceil(stride)];
+    let mut mask = Vec::with_capacity(size[0] * size[1]);
+    for row in pixels.pixels.chunks(pixels.width().max(1)).step_by(stride) {
+        mask.extend(row.iter().step_by(stride).map(|pixel| {
+            let [r, g, b, _] = pixel.to_array();
+            match clip_marks(r, g, b, low, high) {
+                Some(Clip::Highlight) => Color32::from_rgba_unmultiplied_const(255, 60, 60, 210),
+                Some(Clip::Shadow) => Color32::from_rgba_unmultiplied_const(70, 130, 255, 210),
+                None => Color32::TRANSPARENT,
             }
-        }
-        if let Some((mark, from)) = run {
-            fill(mark, from, width, y);
-        }
+        }));
     }
+    egui::ColorImage::new(size, mask)
+}
+
+/// How many decoded pixels one mark stands for, so a mark is about one screen pixel. A frame much
+/// larger than the screen (100% zoom) stops at [`CLIP_MASK_EDGE`], which bounds the work.
+fn clip_stride(pixel_edge: usize, screen_edge: f32) -> usize {
+    let wanted = screen_edge.clamp(1.0, CLIP_MASK_EDGE);
+    ((pixel_edge as f32 / wanted).round() as usize).max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -809,6 +842,27 @@ fn fit_into(into: Vec2, image: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clipping_mask_marks_every_clipped_pixel_at_stride_one() {
+        let (white, gray, black) = (Color32::WHITE, Color32::from_gray(128), Color32::BLACK);
+        let photo = egui::ColorImage::new([3, 2], vec![white, gray, black, gray, gray, white]);
+        let clear: Vec<bool> = clip_mask(&photo, 5, 250, 1).pixels.iter().map(|mark| *mark == Color32::TRANSPARENT).collect();
+        assert_eq!(clear, [false, true, false, true, true, false]);
+        let coarse = clip_mask(&photo, 5, 250, 2);
+        assert_eq!((coarse.size, coarse.pixels.len()), ([2, 1], 2));
+        assert_eq!(clip_stride(2496, 2496.0), 1, "a fitted frame is marked pixel by pixel");
+        assert_eq!(clip_stride(6000, 6000.0), 3, "a 100% zoom is bounded");
+    }
+
+    #[test]
+    fn z_goes_to_the_focus_point_and_stays_on_the_photo() {
+        let (display, pane) = (vec2(3000.0, 2000.0), vec2(1200.0, 400.0));
+        assert_eq!(pan_to((0.5, 0.5), display, pane), Vec2::ZERO);
+        assert_eq!(pan_to((0.6, 0.25), display, pane).round(), vec2(-300.0, 500.0));
+        assert_eq!(pan_to((1.0, 0.0), display, pane), vec2(-900.0, 800.0), "a corner stops at the frame's edge");
+        assert_eq!(pan_to((1.0, 0.0), vec2(1000.0, 300.0), pane), Vec2::ZERO, "a frame inside the pane stays centred");
+    }
 
     #[test]
     fn compare_shows_this_and_the_next_and_three_add_the_one_before() {

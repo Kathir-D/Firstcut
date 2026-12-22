@@ -708,7 +708,10 @@ fn a_photo_that_failed_to_decode_shows_the_reason() {
     harness.run();
     harness.snapshot("failed-photo");
     assert!(harness.query_by_label("Could not open this photo").is_some(), "the loupe names the failure");
-    assert!(harness.query_by_label("The file has no embedded JPEG to display.").is_some(), "and gives the reason, with no path");
+    assert!(
+        harness.query_by_label("The file has no preview that Firstcut can show. It can be damaged or incomplete.").is_some(),
+        "and gives the reason, with no path"
+    );
     assert!(harness.query_by_label("Loading…").is_none(), "it does not wait for pixels that never come");
     // The next photo has not failed: it still waits honestly.
     harness.key_press(egui::Key::ArrowRight);

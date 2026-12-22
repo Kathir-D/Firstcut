@@ -221,7 +221,7 @@ impl SettingsScreen {
                     theme::body(format!("Press the new key for “{}”. Escape cancels.", command_title(&recording.command, recording.argument)))
                 }
                 (None, Some(status)) => theme::body(status),
-                (None, None) => theme::body("Click a key to change it.").color(theme::SECONDARY),
+                (None, None) => theme::body("Click a key to change it. The new key replaces every key on that line.").color(theme::SECONDARY),
             });
         });
         let mut record = None;
@@ -251,7 +251,7 @@ impl SettingsScreen {
                 let recording = self.recording.as_ref() == Some(&this);
                 body.allocate_ui_with_layout(vec2(body.available_width() - 12.0, 28.0), Layout::left_to_right(Align::Center), |line| {
                     line.label(theme::body(title.as_str()));
-                    if let Some(mode) = mode.filter(|mode| !title.contains(mode)) {
+                    if let Some(mode) = mode {
                         line.label(theme::secondary(format!("in {mode} mode")));
                     }
                     line.with_layout(Layout::right_to_left(Align::Center), |line| {
@@ -329,9 +329,9 @@ fn general_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
         let options = [(ArrowBehavior::ContinueIntoNextBatch, "Go into the next batch"), (ArrowBehavior::Stop, "Stop")];
         choice(ui, "At the end of a batch", MENU, &mut general.arrow_behavior, &options)
     });
-    changed |= form_row(body, "Open a batch at", |ui| {
-        let options = [(EnteringBatchBehavior::FirstPhoto, "Its first photo"), (EnteringBatchBehavior::LastViewed, "The last photo viewed")];
-        choice(ui, "Open a batch at", MENU, &mut general.entering_behavior, &options)
+    changed |= form_row(body, "Start each batch at", |ui| {
+        let options = [(EnteringBatchBehavior::FirstPhoto, "The first photo"), (EnteringBatchBehavior::LastViewed, "The last photo viewed")];
+        choice(ui, "Start each batch at", MENU, &mut general.entering_behavior, &options)
     });
     changed |= form_row(body, "Whole batches", |ui| {
         let changed = check(ui, &mut general.reject_whole_batch, "Allow Reject Whole Batch");
@@ -390,7 +390,7 @@ fn viewer_tab(body: &mut Ui, model: &mut Model) -> bool {
     changed |= form_row(body, "Status line", |ui| check(ui, &mut viewer.hud_visible, "Show the shoot counts"));
     changed |= form_row(body, "RAW files", |ui| {
         let changed = check(ui, &mut viewer.exact_raw, "Develop the RAW data");
-        hint(ui, "Off, you see the camera's own JPEG, which is faster.");
+        hint(ui, "When this is off, you see the camera's own JPEG. That is faster.");
         changed
     });
     theme::divider(body);
@@ -401,7 +401,9 @@ fn viewer_tab(body: &mut Ui, model: &mut Model) -> bool {
     });
     changed |= form_row(body, "Clipped highlights", |ui| {
         let shown = format!("above {}", percent(viewer.clipping_highlight_threshold));
-        slider(ui, "Clipped highlights", &mut viewer.clipping_highlight_threshold, 0.8..=1.0, &shown).changed()
+        let changed = slider(ui, "Clipped highlights", &mut viewer.clipping_highlight_threshold, 0.8..=1.0, &shown).changed();
+        hint(ui, "Red marks one color or more this bright. Blue marks all three colors this dark.");
+        changed
     });
     theme::divider(body);
     changed |= form_row(body, "Info shows", |ui| {
@@ -444,7 +446,7 @@ fn metadata_tab(body: &mut Ui, model: &mut Model) -> Option<PickRequest> {
     changed |= form_row(body, "Sidecar files", |ui| {
         let first = check(ui, &mut metadata.write_xmp, "Write ratings and labels to .xmp files");
         let second = check(ui, &mut metadata.write_sidecars_for_jpegs, "Also for JPEG and HEIF photos");
-        hint(ui, "Other programs' edits in an .xmp file stay. Firstcut never writes to the photo files.");
+        hint(ui, "Firstcut keeps the edits that other programs made in an .xmp file. It never writes to the photo files.");
         first || second
     });
     changed |= form_row(body, "Write a keep as", |ui| {

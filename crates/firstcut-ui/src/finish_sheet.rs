@@ -19,9 +19,9 @@ use firstcut_engine::finish::{
     FileOpKind, FinishOptions, FinishPlan, FinishReport, FinishStage, FinishSummary, KeptAction, TYPED_CONFIRMATION, UnkeptAction, kept_needs_path,
     unkept_needs_path,
 };
-use firstcut_engine::model::Model;
+use firstcut_engine::model::{GeneralSettings, Model};
 use firstcut_engine::registry::dispatch;
-use firstcut_types::Tier;
+use firstcut_types::{RatingMode, Tier};
 use serde_json::{Value as Json, json};
 
 use crate::cull::PickRequest;
@@ -88,7 +88,7 @@ impl FinishSheet {
         theme::dialog(ctx, "finish", WIDTH, &title, |ui| match &stage {
             FinishStage::Hidden => {}
             FinishStage::Confirm => confirm_step(ui, enter, &mut asked),
-            FinishStage::Summary(summary) => summary_step(ui, summary, picks, picks_warning.as_deref(), enter, &mut asked),
+            FinishStage::Summary(summary) => summary_step(ui, summary, model.settings(), (picks, picks_warning.as_deref()), enter, &mut asked),
             FinishStage::Options { summary, options } => options_step(ui, summary, options, enter, &mut asked),
             FinishStage::DryRun { summary, plan, requires_typed_confirmation, .. } => {
                 let typed = requires_typed_confirmation.then_some(&mut self.typed);
@@ -175,7 +175,14 @@ fn confirm_step(ui: &mut Ui, enter: bool, asked: &mut Asked) {
     });
 }
 
-fn summary_step(ui: &mut Ui, summary: &FinishSummary, picks: Picks, picks_warning: Option<&str>, enter: bool, asked: &mut Asked) {
+fn summary_step(
+    ui: &mut Ui,
+    summary: &FinishSummary,
+    settings: &GeneralSettings,
+    (picks, picks_warning): (Picks, Option<&str>),
+    enter: bool,
+    asked: &mut Asked,
+) {
     paragraph(ui, &format!("{} in {}", plural(summary.total_photos, "photo"), plural(summary.batch_count, "batch")));
     ui.add_space(4.0);
     ui.scope(|ui| {
@@ -183,8 +190,12 @@ fn summary_step(ui: &mut Ui, summary: &FinishSummary, picks: Picks, picks_warnin
         count_row(ui, "Kept", summary.kept_count(), 0.0);
         theme::divider(ui);
         count_row(ui, "Not kept", summary.unkept_count(), 0.0);
-        count_row(ui, "Good", summary.count(Tier::Good), 16.0);
-        count_row(ui, "Maybe", summary.count(Tier::Maybe), 16.0);
+        // In stars, because stars are what the user gave. Keep mode has no such photos.
+        if settings.rating_mode == RatingMode::Stars {
+            let good = if firstcut_types::clamp_keep_stars(settings.keep_stars) > 4 { "3 or 4 stars" } else { "3 stars" };
+            count_row(ui, good, summary.count(Tier::Good), 16.0);
+            count_row(ui, "1 or 2 stars", summary.count(Tier::Maybe), 16.0);
+        }
         if picks.unrated > 0 {
             count_row(ui, "Picked, not rated", picks.unrated, 16.0);
         }

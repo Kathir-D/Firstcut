@@ -462,6 +462,12 @@ pub(crate) fn text_field(ui: &mut Ui, name: &str, value: &mut String, hint: &str
     response
 }
 
+/// A scrolled list fades out over one row at its edge, so no line of text is cut through its
+/// letters. Lists of photos keep the light default: nothing dark goes over a photo.
+pub(crate) fn fade_scrolled_text(ui: &mut Ui) {
+    ui.spacing_mut().scroll.fade = egui::style::ScrollFadeStyle { strength: 1.0, size: 28.0 };
+}
+
 /// egui gives a slider's knob the gray of its track. A light knob, drawn over it, does not look
 /// disabled. The numbers are the ones egui places its own knob with.
 pub(crate) fn paint_knob(ui: &Ui, slider: &Response, part: f32) {
@@ -548,6 +554,7 @@ pub(crate) fn dialog_over<R>(ctx: &egui::Context, id: &str, width: f32, title: &
             ui.set_width(width);
             // A list that goes on below its edge says so before the pointer is over it.
             ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
+            fade_scrolled_text(ui);
             if !title.is_empty() {
                 ui.label(RichText::new(title).font(semibold(15.0)).color(TEXT));
                 ui.add_space(4.0);

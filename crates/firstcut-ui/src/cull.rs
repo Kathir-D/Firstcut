@@ -74,7 +74,7 @@ pub struct CullScreen {
     pub(crate) zoom: f32,
     /// The pan while zoomed in; the pane centres the photo at rest.
     pub(crate) pan: Vec2,
-    /// Z asked for 100% at the pane's centre; the loupe knows the fit, so it applies it.
+    /// Z asked for 100% at the focus point (or the centre, when the file names none); the loupe knows the fit, so it applies it.
     pub(crate) zoom_to_native: bool,
     /// The zoom that is 100% for the photo in the loupe, once its size is known.
     pub(crate) native: Option<f32>,
@@ -597,7 +597,7 @@ impl CullScreen {
 
     /// One line about the current photo, always in the same place: the file and its exposure on
     /// the left, the rating in the middle, zoom, position and the shoot's counts on the right.
-    /// A narrow window drops the exposure first, then the counts.
+    /// A narrow window drops the counts first, then the exposure from its least needed part.
     fn status_line(&mut self, ui: &mut Ui, model: &Model, images: &FrameImages<'_>) {
         let frame = egui::Frame::new().fill(theme::FIELD);
         egui::Panel::bottom("status").exact_size(STATUS_HEIGHT).resizable(false).show_separator_line(false).frame(frame).show(ui, |bar| {
@@ -662,7 +662,7 @@ impl CullScreen {
             if self.hud_visible && model.phase() == Phase::Culling {
                 place(
                     bar,
-                    &tier_line(&model.counts_by_tier(), Picks::of(model.photos().iter().map(|photo| &photo.rating), model.settings())),
+                    &tier_line(&model.counts_by_tier(), Picks::of(model.photos().iter().map(|photo| &photo.rating), settings), settings),
                     theme::SECONDARY,
                     "counts",
                 );
@@ -670,17 +670,18 @@ impl CullScreen {
 
             // The left, in what the middle leaves.
             let mut left = area.left();
-            for (text, color, id) in
-                [(file_name_of(&photo.meta.rel_path), theme::TEXT, "file"), (inspector::exposure_line(photo), theme::SECONDARY, "exposure")]
-            {
+            let exposure = inspector::exposure_lines(photo).into_iter().map(|line| (line, theme::SECONDARY, "exposure"));
+            let mut drawn = "";
+            for (text, color, id) in std::iter::once((file_name_of(&photo.meta.rel_path), theme::TEXT, "file")).chain(exposure) {
                 let galley = bar.painter().layout_no_wrap(text.clone(), theme::regular(theme::BODY), color);
                 let rect = Rect::from_min_size(pos2(left, y - galley.size().y / 2.0), galley.size());
-                if text.is_empty() || rect.right() > middle.left() {
-                    break;
+                if text.is_empty() || drawn == id || rect.right() > middle.left() {
+                    continue;
                 }
                 bar.painter().galley(rect.min, galley, color);
                 name_text(bar, rect, id, &text);
                 left = rect.right() + 20.0;
+                drawn = id;
             }
         });
     }

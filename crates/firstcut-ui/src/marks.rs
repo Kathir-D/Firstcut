@@ -159,17 +159,17 @@ impl Picks {
 }
 
 /// The shoot's counts for the status line. A count of zero is left out, except what is still to
-/// do.
-pub(crate) fn tier_line(counts: &HashMap<Tier, usize>, picks: Picks) -> String {
+/// do. The photos rated below a keep are one number, in stars, because stars are what the user gave.
+pub(crate) fn tier_line(counts: &HashMap<Tier, usize>, picks: Picks, settings: &GeneralSettings) -> String {
     let get = |tier: Tier| counts.get(&tier).copied().unwrap_or(0);
-    let mut parts: Vec<String> = [(Tier::Keep, "kept"), (Tier::Good, "good"), (Tier::Maybe, "maybe"), (Tier::Rejected, "rejected")]
-        .into_iter()
-        .filter(|(tier, _)| get(*tier) > 0)
-        .map(|(tier, word)| format!("{} {word}", get(tier)))
-        .collect();
-    if picks.unrated > 0 {
-        parts.push(format!("{} picked", picks.unrated));
-    }
+    let under = format!("under {} stars", firstcut_types::clamp_keep_stars(settings.keep_stars));
+    let counted = [
+        (get(Tier::Keep), "kept"),
+        (get(Tier::Good) + get(Tier::Maybe), under.as_str()),
+        (get(Tier::Rejected), "rejected"),
+        (picks.unrated, "picked"),
+    ];
+    let mut parts: Vec<String> = counted.into_iter().filter(|(count, _)| *count > 0).map(|(count, word)| format!("{count} {word}")).collect();
     parts.push(format!("{} unrated", get(Tier::Unrated).saturating_sub(picks.unrated)));
     parts.join("   ")
 }
@@ -224,10 +224,14 @@ mod tests {
         let mut counts = HashMap::new();
         counts.insert(Tier::Keep, 2);
         counts.insert(Tier::Unrated, 5);
-        assert_eq!(tier_line(&counts, Picks::default()), "2 kept   5 unrated");
+        let stars = GeneralSettings::default();
+        assert_eq!(tier_line(&counts, Picks::default(), &stars), "2 kept   5 unrated");
         counts.insert(Tier::Rejected, 1);
-        assert_eq!(tier_line(&counts, Picks::default()), "2 kept   1 rejected   5 unrated");
-        assert_eq!(tier_line(&counts, Picks { unrated: 3, not_kept: 4 }), "2 kept   1 rejected   3 picked   2 unrated");
+        assert_eq!(tier_line(&counts, Picks::default(), &stars), "2 kept   1 rejected   5 unrated");
+        assert_eq!(tier_line(&counts, Picks { unrated: 3, not_kept: 4 }, &stars), "2 kept   1 rejected   3 picked   2 unrated");
+        counts.insert(Tier::Good, 1);
+        counts.insert(Tier::Maybe, 2);
+        assert_eq!(tier_line(&counts, Picks::default(), &stars), "2 kept   3 under 4 stars   1 rejected   5 unrated");
     }
 
     #[test]
