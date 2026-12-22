@@ -11,6 +11,8 @@
 //!   the port they sat in v1 `batch::view` and were read by both the ordering/batching
 //!   crate and `firstcut-meta` (which implements the trait for `PhotoMeta`); a shared
 //!   definition is what breaks the order↔batch↔meta cycle.
+//! * [`batching`] — `BatchingMode`: the batcher reads it and the catalog stores it, and neither
+//!   may depend on the other.
 //! * [`rating`] — moved out of v1 `store::rating` verbatim. `firstcut-xmp` and
 //!   `firstcut-fileops` need it and neither may depend on the catalog, which is the
 //!   bottom-safe home for it.
@@ -24,6 +26,7 @@
 //!
 //! Keep names and APIs identical to v1 so ported code and tests need no redesign.
 
+pub mod batching;
 pub mod histogram;
 pub mod ids;
 pub mod photo;
@@ -31,6 +34,7 @@ pub mod rating;
 pub mod row;
 pub mod sidecar;
 
+pub use batching::BatchingMode;
 pub use histogram::Histogram;
 pub use ids::{BatchId, PhotoId, batch_id, fnv1a64, fold_to_i64, photo_id};
 pub use photo::{Photo, effective_time_ms, time_is_fallback};

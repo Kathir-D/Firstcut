@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use firstcut_batching::batch::fixture::PhotoMeta;
 use firstcut_batching::batch::view::Photo;
-use firstcut_batching::batch::{BatchParams, GroundTruth, PhotoId, batch_with, evaluate_names};
+use firstcut_batching::batch::{BatchParams, BatchingMode, GroundTruth, PhotoId, PlayParams, batch_mode, batch_with, evaluate_names};
 use serde_json::Value;
 
 const GAMES: [&str; 4] = ["Game1JENKS", "Gane2NC", "Game3KC", "Game4VRE"];
@@ -61,6 +61,28 @@ fn batch_names(game: &str) -> Result<Vec<Vec<String>>, String> {
                 .collect::<Result<Vec<String>, String>>()
         })
         .collect()
+}
+
+/// Plays on every real game: each play is one or more whole bursts, in order, and no photo is lost.
+/// The counts are what the owner sees, so a change to them has to be read, not just accepted.
+#[test]
+fn plays_are_whole_runs_of_bursts_for_every_game() {
+    let counts: Vec<(&str, usize, usize)> = GAMES
+        .iter()
+        .map(|game| {
+            let photos = load_photos(game).expect("the fixture loads");
+            let cut = |mode| batch_mode(&photos, &HashMap::new(), &[], BatchParams::default(), PlayParams::default(), mode).batches;
+            let (bursts, plays) = (cut(BatchingMode::Bursts), cut(BatchingMode::Plays));
+            let ends = |batches: &[firstcut_batching::batch::Batch]| -> std::collections::HashSet<PhotoId> {
+                batches.iter().filter_map(|b| b.photo_ids.last().copied()).collect()
+            };
+            assert!(ends(&plays).is_subset(&ends(&bursts)), "{game}: a play ends inside a burst");
+            let flat = |batches: &[firstcut_batching::batch::Batch]| batches.iter().flat_map(|b| b.photo_ids.clone()).collect::<Vec<_>>();
+            assert_eq!(flat(&plays), flat(&bursts), "{game}: a photo was lost or moved");
+            (*game, plays.len(), bursts.len())
+        })
+        .collect();
+    assert_eq!(counts, [("Game1JENKS", 103, 157), ("Gane2NC", 73, 109), ("Game3KC", 115, 207), ("Game4VRE", 68, 152)]);
 }
 
 /// Every invariant todo.md §5 states, checked against every game. These hold for any thresholds.
@@ -303,6 +325,11 @@ fn boundary_f1_matches_the_visual_ground_truth() {
             m.wrong_merges,
             m.wrong_splits
         );
+        let photos = load_photos(game).expect("the fixture loads");
+        let names: HashMap<PhotoId, String> = photos.iter().map(|p| (p.id, p.rel_path.clone())).collect();
+        let plays = batch_mode(&photos, &HashMap::new(), &[], BatchParams::default(), PlayParams::default(), BatchingMode::Plays);
+        let score = firstcut_batching::batch::evaluate_boundaries(&plays.batches, &truth, |id| names.get(&id).cloned());
+        println!("{game}: Plays F1 {:.1}% ({} batches; Bursts {})", score.f1_percent(), plays.batches.len(), predicted.len());
 
         // todo.md §5.4: ≥ 98% boundary F1 and zero merges of clearly different plays.
         if m.f1 < 0.98 {

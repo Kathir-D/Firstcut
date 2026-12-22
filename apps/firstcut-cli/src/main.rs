@@ -19,7 +19,7 @@ use std::process::ExitCode;
 
 use firstcut_batching::batch::fixture::Folder;
 use firstcut_batching::batch::signals::Decision;
-use firstcut_batching::batch::{BatchParams, PhotoId, batch_with};
+use firstcut_batching::batch::{BatchParams, BatchingMode, GroundTruth, PhotoId, PlayParams, batch_mode, batch_with, evaluate_boundaries};
 use firstcut_batching::order;
 use firstcut_engine::pipeline::{Viewport, fit_edge};
 
@@ -92,8 +92,9 @@ COMMANDS
   order <meta.json>
         Print capture order, one file name per line.
 
-  batch <meta.json> [--json] [--freeze-from <i>] [--freeze-to <j>]
-        Print the batches. Metadata only: every ambiguous boundary is provisional.
+  batch <meta.json> [--mode plays|bursts] [--json] [--truth <file>] [--freeze-from <i>] [--freeze-to <j>]
+        Print the batches, by plays unless told otherwise. Metadata only: every ambiguous boundary
+        is provisional. `--truth` prints the boundary score against a ground-truth file instead.
 
   gaps <meta.json> [--sorted]
         Print the Δt histogram and every boundary in the ambiguous zone with its
@@ -194,8 +195,27 @@ fn cmd_order(args: &[String]) -> Result<(), String> {
 fn cmd_batch(args: &[String]) -> Result<(), String> {
     let (folder, opts) = load_folder(args)?;
     let frozen = frozen_batches(&folder, &opts);
-    let params = BatchParams::default();
-    let outcome = batch_with(&folder.photos, &HashMap::new(), &frozen, params);
+    let outcome = batch_mode(&folder.photos, &HashMap::new(), &frozen, BatchParams::default(), PlayParams::default(), opts.mode);
+
+    if let Some(path) = &opts.truth {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let truth: GroundTruth = serde_json::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+        let m = evaluate_boundaries(&outcome.batches, &truth, |id| folder.get_by_id(id).map(|p| p.rel_path.clone()));
+        println!(
+            "{} {}: {} batches, truth {}; F1 {:.1}% (precision {:.1}, recall {:.1}), {} wrong merges, {} wrong splits, {} unusable names",
+            truth.game,
+            opts.mode,
+            outcome.batches.len(),
+            truth.batches.len(),
+            m.f1_percent(),
+            m.precision * 100.0,
+            m.recall * 100.0,
+            m.wrong_merges,
+            m.wrong_splits,
+            m.unusable_truth_names.len()
+        );
+        return Ok(());
+    }
 
     if opts.json {
         let json = serde_json::to_string_pretty(&outcome.batches).map_err(|e| e.to_string())?;
@@ -961,6 +981,10 @@ struct Opts {
     /// `--folder <dir>`: a real folder of photographs to time the header scan on, as opposed to a
     /// committed metadata dump. `bench` without it times `order()` + `batch()` only.
     folder: Option<PathBuf>,
+    /// `--mode plays|bursts`; the app's default when absent.
+    mode: BatchingMode,
+    /// `--truth <file>`: score the batches against it.
+    truth: Option<PathBuf>,
 }
 
 fn load_folder(args: &[String]) -> Result<(Folder, Opts), String> {
@@ -972,6 +996,8 @@ fn load_folder(args: &[String]) -> Result<(Folder, Opts), String> {
             "--json" => opts.json = true,
             "--sorted" => opts.sorted = true,
             "--folder" => opts.folder = Some(PathBuf::from(flag(args, &mut i, "--folder")?)),
+            "--mode" => opts.mode = flag(args, &mut i, "--mode")?.parse().map_err(|()| "--mode is plays or bursts")?,
+            "--truth" => opts.truth = Some(PathBuf::from(flag(args, &mut i, "--truth")?)),
             "--repeat" => opts.repeat = flag(args, &mut i, "--repeat")?.parse().unwrap_or(5).max(1),
             "--freeze-from" => {
                 opts.freeze_from = Some(flag(args, &mut i, "--freeze-from")?.parse().map_err(|_| "bad --freeze-from")?);

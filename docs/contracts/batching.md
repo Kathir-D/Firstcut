@@ -98,6 +98,24 @@ but never across camera bodies, orientations, or times that are not real capture
 file-system timestamp is a guess and must never merge anything (REV-63, `singles_close`,
 `batch/mod.rs:507-530`).
 
+## Plays and Bursts
+
+`BatchingMode` (`firstcut-types`) has two values. **Plays** is the default; **Bursts** is `batch_with`
+exactly as described above.
+
+```rust
+pub fn batch_mode<P: Photo>(photos: &[P], sigs: &HashMap<PhotoId, VisualSig>, frozen: &[Batch],
+                            params: BatchParams, play: PlayParams, mode: BatchingMode) -> BatchOutcome;
+```
+
+Plays cuts the bursts first and then joins whole neighbouring bursts (`batch/plays.rs`), so a play
+never ends inside a burst. Sideline, crowd and band shots between two plays stay in small batches of
+their own. A frozen batch is never joined to a neighbour and never cut. `PlayParams` holds the limits.
+
+The owner answered the ambiguous **burst** boundaries of the four test games. Those answers score
+Bursts. They do not score Plays: a play joins bursts that the owner was right to keep apart. No
+ground truth for plays exists, so no accuracy is claimed for that mode.
+
 ## VisualSig algorithm (pipeline implements it; must match exactly)
 
 1. Start from the 256 px thumbnail (longest edge 256), orientation applied, sRGB.
@@ -142,6 +160,8 @@ file-system timestamp is a guess and must never merge anything (REV-63, `singles
 
 ## Changelog
 
+- v0.4 (2026-12-22): added `BatchingMode`, `batch_mode` and `PlayParams`. The session now passes only
+  *visited* batches as `frozen`, which is what this contract already said.
 - v0.1: initial draft.
 - v0.2 (2026-09-30): single-frame grouping is on by default with a 5 s window (owner's decision):
   consecutive one-photo batches within the window are one batch, but never across camera bodies,

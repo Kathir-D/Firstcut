@@ -11,6 +11,7 @@
 
 pub mod eval;
 pub mod fixture;
+pub mod plays;
 pub mod signals;
 pub mod view;
 pub mod visual;
@@ -22,10 +23,11 @@ use serde::{Deserialize, Serialize};
 use crate::batch::signals::{Decision, FrameIntervals, PairSignals, Thresholds};
 use crate::order;
 pub use eval::{BoundaryMetrics, GroundTruth, evaluate_boundaries, evaluate_names};
-pub use firstcut_types::Photo;
 use firstcut_types::effective_time_ms;
 pub use firstcut_types::{BatchId, PhotoId, batch_id, fnv1a64, fold_to_i64, photo_id};
+pub use firstcut_types::{BatchingMode, Photo};
 pub use fixture::{FileKind, PhotoMeta, RawFormat, TimeSource};
+pub use plays::{PlayParams, batch_mode};
 pub use visual::{VisualSig, distance, visual_sig};
 
 /// One burst, or one moment of action. The unit the user culls.
