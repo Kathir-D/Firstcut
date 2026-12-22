@@ -1605,7 +1605,7 @@ impl Model {
     pub fn set_keep(&mut self) -> Option<Rating> {
         // The two buttons, not a toggle: idempotent. A "Keep" button that toggled would make a
         // second click mean "not keep", which is not what the button says (app-model.md).
-        self.rate_current(|rating| Rating { keep: true, ..rating })
+        self.rate_current(kept)
     }
 
     pub fn set_not_keep(&mut self) -> Option<Rating> {
@@ -1613,11 +1613,13 @@ impl Model {
     }
 
     pub fn toggle_keep(&mut self) -> Option<Rating> {
-        self.rate_current(|rating| Rating { keep: !rating.keep, ..rating })
+        // On a rejected photo this is always a keep: the user changed their mind about it.
+        self.rate_current(|rating| if rating.keep && !rating.is_rejected() { Rating { keep: false, ..rating } } else { kept(rating) })
     }
 
+    /// A reject takes the keep away, so a photo never holds two answers. Stars stay, as in v1.
     pub fn reject_flag(&mut self) -> Option<Rating> {
-        self.rate_current(|rating| Rating { flag: Flag::Reject, ..rating })
+        self.rate_current(|rating| Rating { flag: Flag::Reject, keep: false, ..rating })
     }
 
     pub fn unflag(&mut self) -> Option<Rating> {
@@ -1891,6 +1893,11 @@ impl SessionListener for SessionForwarder {
     }
 }
 
+/// The rating after "Keep". A reject wins over a keep everywhere, so it has to go.
+fn kept(rating: Rating) -> Rating {
+    Rating { keep: true, flag: if rating.is_rejected() { Flag::None } else { rating.flag }, ..rating }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2017,6 +2024,34 @@ mod tests {
 
         assert!(model.undo(), "the whole batch is one step");
         assert!(model.photos().iter().all(|photo| photo.rating.flag != Flag::Reject), "one undo takes the batch back");
+    }
+
+    /// Finish reads one answer per photo and a reject wins, so a keep that left the reject in place
+    /// would move a photo out that the user had just kept.
+    #[test]
+    fn a_keep_and_a_reject_replace_each_other() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("IMG_0001.CR3"), synthetic(1)).unwrap();
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.set_rating_mode(RatingMode::KeepNotKeep);
+        let tier = |model: &Model| model.photos()[0].rating.tier(RatingMode::KeepNotKeep);
+
+        model.reject_flag();
+        model.toggle_keep();
+        assert_eq!(tier(&model), Tier::Keep, "P after X keeps the photo");
+        model.reject_flag();
+        assert_eq!(model.photos()[0].rating, Rating { flag: Flag::Reject, ..Rating::default() }, "X takes the keep away");
+        model.set_keep();
+        assert_eq!(tier(&model), Tier::Keep, "the Keep command does the same");
+        assert!(model.undo());
+        assert_eq!(tier(&model), Tier::Rejected, "one undo step brings the reject back");
+
+        // An older session can hold both. P then means keep, not "remove the keep".
+        model.rate_current(|_| Rating { flag: Flag::Reject, keep: true, ..Rating::default() });
+        model.toggle_keep();
+        assert_eq!(tier(&model), Tier::Keep);
     }
 
     /// v1's rule: Reject Whole Batch only touches frames nobody has rated yet. A half-culled

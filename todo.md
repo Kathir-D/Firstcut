@@ -218,6 +218,15 @@ below is struck through where finished, and what remains is either in [§0.2](#0
 > flag as v1's did, and the app is not notarized. On Linux, Move to Trash uses
 > `~/.Trash`, which desktop trash folders do not show.
 >
+> **2026-12-22 update — the UI redesign** (branch `ui-redesign`, draft PR #9 into `v2`). Every screen
+> follows [docs/ui/design-brief.md](docs/ui/design-brief.md). Independent reviewers passed the
+> Stars-mode screens and, after one failed round, the Shortcuts sheet and Keep mode. AGENTS.md makes
+> that review a rule. Faults found on the way and fixed: 100% zoom stayed soft, P on a rejected photo
+> did not keep it, and the Finish check showed a wrong `_Not kept` path for a folder opened through a
+> symlink. Open, from the last review: P cannot remove a keep that comes from 4 or 5 stars; U does not
+> clear a keep; the current frame is hard to find beside other kept frames; the Finish dialog changes
+> its height between steps; the histogram has 64 coarse bins.
+>
 > **2026-12-21 update — a fresh-open stress test, and what it fixed.** 26 commits,
 > `111b2f8`…`80eeec5`. The goal was to prove a cold, fresh open goes through real CR3 shoots
 > at speed with no lag and no frame that fails to load. `scripts/stress/run.sh` launches the

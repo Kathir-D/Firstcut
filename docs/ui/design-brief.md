@@ -91,12 +91,15 @@ All marks are outside the photo, except the Keep-mode ring, which is on the edge
 
 | State | Stars mode | Keep mode | Photo in the strip and grid |
 | --- | --- | --- | --- |
-| No rating | No mark, no ring | No mark, no ring | Normal |
+| No decision | No mark, no ring. "Unrated" in words | No mark, no ring. "Not marked" in words | Normal |
 | 1 to 5 stars | That number of light-gray stars | The keep or not-keep mark it maps to | Normal |
 | Pick | Light-gray flag | Green check and green ring | Normal |
 | Reject | Red cross | Red cross and red ring | Dimmed, still readable |
 | Colour label | Small dot beside the marks | The same | Normal |
 | Current photo | Gray plate behind the frame | The same, with its ring | Normal |
+
+A photo has one answer: a keep removes the reject, and a reject removes the keep. In Keep mode a
+photo with too few stars for a keep is "not marked", because "unrated" is wrong for it.
 
 A keep has a check and a ring, so the state does not depend on colour alone. The loupe never dims a
 photo. With auto-advance on, the strip shows the mark on the photo that was just rated.
@@ -183,6 +186,8 @@ keys do nothing here. `⌘L` asks for a batch number from any view.
 **Dialogs.** A dialog stands below the toolbar. The title at the top left, the buttons at the bottom right, the default button last.
 Return presses the default button and Escape cancels. A dialog that is taller than the window
 scrolls its content, never its buttons. The photo behind it stays visible but darker.
+Scrolled text fades over half a row. Photos in the grid and the filmstrip never fade: nothing dark
+goes over a photo.
 
 **Finish.** The same frame for each step:
 
@@ -206,7 +211,8 @@ alone.
 the control in the right column. The window behind is not dimmed while the user moves "Gray behind
 the photo", so the result is visible. A change applies at once, so the only button is Done.
 
-**Shortcuts.** Two columns, grouped by task, with key caps.
+**Shortcuts.** Two columns, grouped by task, with key caps. The `?` key opens it. Keep mode shows its
+own keys first and the star keys after them.
 
 **Loading and errors.** "Loading…" where the photo will be. A photo that cannot open says "Could not
 open this photo" and the reason, and the user can still rate it. An error is a small dialog with the

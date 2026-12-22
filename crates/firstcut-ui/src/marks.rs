@@ -29,7 +29,8 @@ pub(crate) fn marks(rating: &Rating, settings: &GeneralSettings) -> Vec<Mark> {
         Flag::None => {}
     }
     match settings.rating_mode {
-        RatingMode::KeepNotKeep if rating.keep => marks.push(Mark::Keep),
+        // A reject wins. An older session can hold both.
+        RatingMode::KeepNotKeep if rating.keep && !rating.is_rejected() => marks.push(Mark::Keep),
         RatingMode::Stars if rating.stars > 0 => marks.push(Mark::Stars(rating.stars)),
         _ => {}
     }
@@ -96,6 +97,15 @@ pub(crate) fn paint(painter: &Painter, at: Pos2, anchor: Align2, marks: &[Mark],
     total
 }
 
+/// The word for a photo that still waits for a decision. Keep mode does not say "unrated": the
+/// photo can have stars from Stars mode that are too few for a keep.
+pub(crate) fn undecided(mode: RatingMode) -> &'static str {
+    match mode {
+        RatingMode::Stars => "Unrated",
+        RatingMode::KeepNotKeep => "Not marked",
+    }
+}
+
 /// The rating in words, as the current mode shows it: the same rule Finish uses to decide a
 /// keep, so a 5-star photo in Keep mode reads "Keep" because Finish will keep it.
 pub(crate) fn rating_summary(rating: &Rating, settings: &GeneralSettings) -> String {
@@ -108,9 +118,8 @@ pub(crate) fn rating_summary(rating: &Rating, settings: &GeneralSettings) -> Str
         Flag::None => {}
     }
     match (mode, rating.stars) {
-        (RatingMode::KeepNotKeep, _) if rating.keep => parts.push(String::from("Keep")),
-        // Too few stars for a keep count as unrated in Keep mode, here as in the shoot counts.
-        _ if parts.is_empty() && (mode == RatingMode::KeepNotKeep || rating.stars == 0) => parts.push(String::from("Unrated")),
+        (RatingMode::KeepNotKeep, _) if rating.keep && !rating.is_rejected() => parts.push(String::from("Keep")),
+        _ if parts.is_empty() && (mode == RatingMode::KeepNotKeep || rating.stars == 0) => parts.push(String::from(undecided(mode))),
         (RatingMode::Stars, 1) => parts.push(String::from("1 star")),
         (RatingMode::Stars, stars) if stars > 1 => parts.push(format!("{stars} stars")),
         _ => {}
@@ -145,15 +154,16 @@ impl Picks {
     pub(crate) fn warning(self, settings: &GeneralSettings) -> Option<String> {
         let (verb, count) = match self.not_kept {
             0 => return None,
-            1 => (("has", "is", "It counts"), 1),
-            many => (("have", "are", "They count"), many),
+            1 => (("is", "It counts"), 1),
+            many => (("are", "They count"), many),
         };
         let photos = theme::plural(count, "picked photo");
         Some(match settings.rating_mode {
-            RatingMode::Stars => {
-                format!("{photos} {} fewer than {} stars. {} as not kept.", verb.0, firstcut_types::clamp_keep_stars(settings.keep_stars), verb.2)
-            }
-            RatingMode::KeepNotKeep => format!("{photos} {} not marked as a keep. {} as not kept.", verb.1, verb.2),
+            RatingMode::Stars => match firstcut_types::clamp_keep_stars(settings.keep_stars) {
+                5 => format!("{photos} {} not rated 5 stars. {} as not kept.", verb.0, verb.1),
+                keep => format!("{photos} {} not rated {keep} stars or more. {} as not kept.", verb.0, verb.1),
+            },
+            RatingMode::KeepNotKeep => format!("{photos} {} not marked as a keep. {} as not kept.", verb.0, verb.1),
         })
     }
 }
@@ -170,7 +180,8 @@ pub(crate) fn tier_line(counts: &HashMap<Tier, usize>, picks: Picks, settings: &
         (picks.unrated, "picked"),
     ];
     let mut parts: Vec<String> = counted.into_iter().filter(|(count, _)| *count > 0).map(|(count, word)| format!("{count} {word}")).collect();
-    parts.push(format!("{} unrated", get(Tier::Unrated).saturating_sub(picks.unrated)));
+    let left = get(Tier::Unrated).saturating_sub(picks.unrated);
+    parts.push(format!("{left} {}", undecided(settings.rating_mode).to_lowercase()));
     parts.join("   ")
 }
 
@@ -190,8 +201,8 @@ mod tests {
         assert_eq!(rating_summary(&rated, &stars), "Pick, 4 stars, Red label");
         assert_eq!(rating_summary(&Rating::default(), &stars), "Unrated");
         assert_eq!(rating_summary(&Rating { keep: true, ..Rating::default() }, &keep), "Keep");
-        assert_eq!(rating_summary(&Rating::default(), &keep), "Unrated");
-        assert_eq!(rating_summary(&Rating { stars: 2, ..Rating::default() }, &keep), "Unrated");
+        assert_eq!(rating_summary(&Rating::default(), &keep), "Not marked");
+        assert_eq!(rating_summary(&Rating { stars: 2, ..Rating::default() }, &keep), "Not marked");
         // Finish keeps a photo at the keep threshold in Keep mode; the words must say so.
         assert_eq!(rating_summary(&Rating::stars(5), &keep), "Keep");
         // A keep made in Keep mode reads as one star in Stars mode, not as unrated.
@@ -207,6 +218,9 @@ mod tests {
         assert!(marks(&Rating::default(), &stars).is_empty(), "an unrated photo has no mark");
         assert_eq!(marks(&Rating::stars(5), &keep), vec![Mark::Keep]);
         assert!(marks(&Rating::stars(2), &keep).is_empty());
+        let both = Rating { flag: Flag::Reject, ..Rating::stars(5) };
+        assert_eq!(marks(&both, &keep), vec![Mark::Reject], "one answer for each photo");
+        assert_eq!(rating_summary(&both, &keep), "Rejected");
         assert_eq!(marks(&Rating { flag: Flag::Reject, ..Rating::default() }, &stars), vec![Mark::Reject]);
     }
 
@@ -241,7 +255,7 @@ mod tests {
         let ratings = [pick(0), pick(2), pick(4), Rating::stars(5), Rating::default()];
         let picks = Picks::of(ratings.iter(), &stars);
         assert_eq!(picks, Picks { unrated: 1, not_kept: 2 });
-        assert_eq!(picks.warning(&stars).as_deref(), Some("2 picked photos have fewer than 4 stars. They count as not kept."));
+        assert_eq!(picks.warning(&stars).as_deref(), Some("2 picked photos are not rated 4 stars or more. They count as not kept."));
         let one = Picks { unrated: 1, not_kept: 1 };
         assert_eq!(one.warning(&keep_mode()).as_deref(), Some("1 picked photo is not marked as a keep. It counts as not kept."));
         assert_eq!(Picks::of([pick(4)].iter(), &stars).warning(&stars), None);

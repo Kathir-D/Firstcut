@@ -330,7 +330,7 @@ fn finish_leaves_the_user_on_a_photo_that_is_still_there() {
     run("batch.goto", json!({ "index": 1 }));
     run("photo.next", json!({}));
     let mut window = app.window();
-    for label in ["Finish…", "Continue", "Continue", "Preview", "Finish", "Done"] {
+    for label in ["Finish…", "Continue", "Continue", "Continue", "Finish", "Done"] {
         window.get_by_label(label).click();
         window.run();
     }

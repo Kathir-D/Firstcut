@@ -73,6 +73,8 @@ sweep (§4.5) is enforced across the workspace.
 - Two folders with the same file names each show their own pictures. Before, the second folder
   could show the first one's pictures from the cache. Undo Finish puts photos back in the
   batches they left.
+- Keep and reject replace each other. Before, P on a rejected photo in Keep mode left it rejected,
+  and Finish then moved it out.
 - Windows: the release app has no console window and the exe is signed before it is zipped.
 - Native folder picker via `rfd`, including camera-card roots with multiple rolls asking
   “Choose a Shoot”.

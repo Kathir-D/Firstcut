@@ -332,7 +332,7 @@ fn the_finish_sheet_moves_the_shoot_and_undoes_it() {
         harness.run();
     }
 
-    harness.get_by_label("Preview").click();
+    harness.get_by_label("Continue").click();
     harness.run();
     assert_eq!(state.borrow().finish_stage().name(), "dryRun");
     let ops = match state.borrow().finish_stage() {
@@ -408,7 +408,7 @@ fn a_background_finish_reaches_its_report_and_the_summary_offers_the_undo() {
     };
 
     harness.run();
-    for label in ["Finish…", "Continue", "Continue", "Preview"] {
+    for label in ["Finish…", "Continue", "Continue", "Continue"] {
         harness.get_by_label(label).click();
         harness.run();
     }
@@ -471,7 +471,7 @@ fn the_finish_sheet_shows_the_typed_gate_for_a_permanent_delete() {
     harness.run();
     harness.get_by_label("Continue").click();
     harness.run();
-    harness.get_by_label("Preview").click();
+    harness.get_by_label("Continue").click();
     harness.run();
     match state.borrow().finish_stage() {
         firstcut_engine::finish::FinishStage::DryRun { requires_typed_confirmation, .. } => {
@@ -731,7 +731,7 @@ fn a_photo_that_failed_to_decode_shows_the_reason() {
     harness.snapshot("failed-photo");
     assert!(harness.query_by_label("Could not open this photo").is_some(), "the loupe names the failure");
     assert!(
-        harness.query_by_label("The file has no preview that Firstcut can show. It can be damaged or incomplete.").is_some(),
+        harness.query_by_label("The file has no preview that Firstcut can show. It may be damaged or incomplete.").is_some(),
         "and gives the reason, with no path"
     );
     assert!(harness.query_by_label("Loading…").is_none(), "it does not wait for pixels that never come");

@@ -3,7 +3,7 @@
 use egui::{Align2, Key, Rect, Role, Sense, Ui, WidgetInfo, pos2, vec2};
 use firstcut_engine::model::Model;
 use firstcut_engine::registry::dispatch;
-use firstcut_types::{BatchingMode, PhotoId};
+use firstcut_types::{BatchingMode, PhotoId, RatingMode};
 use serde_json::json;
 
 use crate::FrameImages;
@@ -137,8 +137,6 @@ impl CullScreen {
         let mut chosen = None;
         let mut covers = Vec::new();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.background)).show(ui, |panel| {
-            // A shadow over a photo at the edge would change how light it looks.
-            panel.spacing_mut().scroll.fade.strength = 0.0;
             let area = panel.max_rect();
             self.photo_area = Some(area);
             let inner = area.width() - GAP * 2.0;
@@ -248,6 +246,8 @@ impl BatchCell {
         let count = first.map_or(0, |_| 1 + present.count());
         let rated = model.rated_in_batch(index);
         let photos = theme::plural(count, "photo");
+        // The same words as the shoot counts.
+        let word = if model.settings().rating_mode == RatingMode::Stars { "rated" } else { "marked" };
         Some(Self {
             number,
             cover: first.map(|photo| photo.meta.id),
@@ -255,7 +255,7 @@ impl BatchCell {
                 .and_then(|photo| photo.meta.capture_time.as_ref())
                 .filter(|_| plays)
                 .map(|time| clock_time(time.unix_ms, time.offset_minutes.unwrap_or(0))),
-            photos: if rated == 0 { photos } else { format!("{photos}, {} rated", theme::number(rated)) },
+            photos: if rated == 0 { photos } else { format!("{photos}, {} {word}", theme::number(rated)) },
             seen: batch.visited,
         })
     }
