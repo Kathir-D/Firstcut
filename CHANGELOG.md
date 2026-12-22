@@ -48,6 +48,12 @@ sweep (§4.5) is enforced across the workspace.
 - The Info panel shows the fields chosen in Settings, histogram first. A Debug HUD shows
   frame times, the decode queue, the cache and memory. Cells show ratings as Finish reads
   them and mark rejects. Z and a trackpad pinch zoom to 1:1.
+- A new look for every screen, by the rules in `docs/ui/design-brief.md`: one type scale, neutral
+  grays beside the photo, real icons and stars, and colour only where it means something. On
+  macOS the menus are in the system menu bar and the toolbar is the window's title bar. The
+  position, the rating and the shoot counts are on one line under the photo. Open Folder uses the
+  system panel, and File → Open Path… takes a typed path. C steps through compare 2, compare 3
+  and the loupe.
 - Windows: the release app has no console window and the exe is signed before it is zipped.
 - Native folder picker via `rfd`, including camera-card roots with multiple rolls asking
   “Choose a Shoot”.

@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-pub use firstcut_fileops::{FinishOptions, FinishPlan, KeptAction, UnkeptAction};
+pub use firstcut_fileops::{FileOpKind, FinishOptions, FinishPlan, KeptAction, UnkeptAction};
 use firstcut_types::Tier;
 use serde_json::{Value, json};
 

@@ -19,7 +19,7 @@ use eframe::egui;
 use egui_kittest::kittest::Queryable;
 use firstcut_engine::model::Model;
 use firstcut_types::Histogram;
-use firstcut_ui::{CullScreen, FrameImages};
+use firstcut_ui::{CullScreen, FrameImages, PickRequest};
 
 /// Three synthetic CR3s 10 ms apart (one burst, so one batch) in a scratch shoot, opened.
 fn shoot() -> (tempfile::TempDir, tempfile::TempDir, Model) {
@@ -55,7 +55,7 @@ fn the_culling_screen_shows_the_strip_and_rates_through_keys() {
     let (_sessions, _folder, model) = shoot();
     let bank = bank(&model, &[(160, 32, 32), (32, 96, 160), (32, 160, 96)]);
     // A deterministic hump for all four channels, so the Info panel's histogram is painted
-    // from real data in the snapshot instead of the "histogram…" placeholder.
+    // from real data in the snapshot instead of an empty plate.
     let mut histogram = Histogram::empty();
     for index in 0..64 {
         let hump = |centre: f32| (1.0 - (index as f32 - centre).abs() / 64.0).max(0.02);
@@ -74,7 +74,9 @@ fn the_culling_screen_shows_the_strip_and_rates_through_keys() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: Some(&histogram), display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images =
+            FrameImages { current, thumbs: &bank, histogram: Some(&histogram), display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -163,7 +165,8 @@ fn the_clipping_overlay_marks_highlight_clipped_pixels() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -173,9 +176,8 @@ fn the_clipping_overlay_marks_highlight_clipped_pixels() {
     harness.snapshot("culling-clipping");
 }
 
-/// File → Open Folder… is a typed path the app opens asynchronously. egui's TextEdit does not
-/// expose a WidgetInfo label to the accessibility tree, so this one snapshot disables the
-/// unnamed-input check; the dialog's buttons and the rest of the screen are still named.
+/// ⌘O asks the app for the system's folder panel. File → Open Path… is the typed way, for a folder
+/// the panel is slow to reach.
 #[test]
 fn the_open_folder_dialog_takes_a_path() {
     let (_sessions, _folder, model) = shoot();
@@ -183,20 +185,28 @@ fn the_open_folder_dialog_takes_a_path() {
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).with_accessibility_check(false).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::O);
     harness.run();
+    assert_eq!(screen.borrow_mut().take_pick_request(), Some(PickRequest::OpenFolder), "⌘O asks for the system panel");
+
+    harness.get_by_label("File").click();
+    harness.run();
+    harness.snapshot("menu-file");
+    harness.get_by_label("Open Path…").click();
+    harness.run();
     harness.snapshot("open-folder-dialog");
-    // The field has focus: ⌘O, type, Return opens, with no click in between.
+    // The field has focus: type, Return opens, with no click in between.
     harness.event(egui::Event::Text("/Volumes/CARD/DCIM".to_string()));
     harness.run();
     harness.key_press(egui::Key::Enter);
@@ -220,13 +230,15 @@ fn the_welcome_screen_lists_recent_shoots_and_asks_to_resume() {
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
-        let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images =
+            FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
     harness.run();
     harness.snapshot("welcome-recents");
-    harness.get_by_label("Game1JENKS   ·   3 photos").click();
+    harness.get_by_label("Game1JENKS, 3 photos").click();
     harness.run();
     let requested = screen.borrow_mut().take_open_request().expect("choosing a recent asks the app to open it");
     assert!(requested.ends_with("Game1JENKS"), "the request is the shoot folder, got {}", requested.display());
@@ -247,7 +259,8 @@ fn the_whole_batch_reject_asks_first_and_flags_every_frame() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -257,7 +270,7 @@ fn the_whole_batch_reject_asks_first_and_flags_every_frame() {
     harness.snapshot("reject-batch-dialog");
     assert!(state.borrow().photos().iter().all(|photo| photo.rating.flag != firstcut_types::Flag::Reject), "opening the dialog changes nothing");
 
-    harness.get_by_label("Reject Batch").click();
+    harness.get_by_label("Reject").click();
     harness.run();
     assert!(state.borrow().photos().iter().all(|photo| photo.rating.flag == firstcut_types::Flag::Reject), "confirming flags the batch");
 }
@@ -281,12 +294,13 @@ fn the_finish_sheet_moves_the_shoot_and_undoes_it() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
     harness.run();
-    harness.get_by_label("Finish    Cmd+Enter").click();
+    harness.get_by_label("Finish…").click();
     harness.run();
     assert_eq!(state.borrow().finish_stage().name(), "confirm");
 
@@ -294,7 +308,7 @@ fn the_finish_sheet_moves_the_shoot_and_undoes_it() {
     harness.run();
     assert_eq!(state.borrow().finish_stage().name(), "summary");
 
-    harness.get_by_label("Choose What Happens Next").click();
+    harness.get_by_label("Continue").click();
     harness.run();
     assert_eq!(state.borrow().finish_stage().name(), "options");
     harness.snapshot("finish-options");
@@ -344,13 +358,18 @@ fn a_background_finish_reaches_its_report_and_the_summary_offers_the_undo() {
     model.rate_stars(5);
     model.set_background_finish(true);
     let folder = root.path().join("Game1JENKS");
+    // While the model does not listen to the run, its sheet stands still for the snapshot.
+    let listening = std::cell::Cell::new(true);
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
     let bank = bank(&state.borrow(), &[(160, 32, 32), (32, 96, 160), (32, 160, 96)]);
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
-        model.drain_session_messages();
-        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        if listening.get() {
+            model.drain_session_messages();
+        }
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.borrow_mut().show(ui, &mut model, &images);
     });
     // `step`, not `run`: the running screen asks for the next frame for as long as it is up.
@@ -366,21 +385,30 @@ fn a_background_finish_reaches_its_report_and_the_summary_offers_the_undo() {
     };
 
     harness.run();
-    for label in ["Finish    Cmd+Enter", "Continue", "Choose What Happens Next", "Preview"] {
+    for label in ["Finish…", "Continue", "Continue", "Preview"] {
         harness.get_by_label(label).click();
         harness.run();
     }
+    listening.set(false);
     harness.get_by_label("Finish").click();
+    harness.step();
+    harness.step();
+    assert_eq!(state.borrow().finish_stage().name(), "running");
+    assert!(harness.query_by_label("Stop").is_some(), "a run can be stopped");
+    harness.snapshot("finish-running");
+    listening.set(true);
     settle(&mut harness);
     assert_eq!(state.borrow().finish_stage().name(), "report");
     assert_eq!(state.borrow().photos().len(), 1);
+    harness.snapshot("finish-report");
     harness.get_by_label("Done").click();
     harness.run();
 
-    harness.get_by_label("Finish    Cmd+Enter").click();
+    harness.get_by_label("Finish…").click();
     harness.run();
     harness.get_by_label("Continue").click();
     harness.run();
+    harness.snapshot("finish-undo-last");
     harness.get_by_label("Undo Last Finish").click();
     settle(&mut harness);
     assert_eq!(state.borrow().photos().len(), 3, "every photo is back");
@@ -404,16 +432,17 @@ fn the_finish_sheet_shows_the_typed_gate_for_a_permanent_delete() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
     harness.run();
-    harness.get_by_label("Finish    Cmd+Enter").click();
+    harness.get_by_label("Finish…").click();
     harness.run();
     harness.get_by_label("Continue").click();
     harness.run();
-    harness.get_by_label("Choose What Happens Next").click();
+    harness.get_by_label("Continue").click();
     harness.run();
     harness.get_by_label("Preview").click();
     harness.run();
@@ -424,15 +453,16 @@ fn the_finish_sheet_shows_the_typed_gate_for_a_permanent_delete() {
         other => panic!("expected a dry run, got {}", other.name()),
     }
 
+    harness.snapshot("finish-delete");
     harness.get_by_role(egui::accesskit::Role::TextInput).type_text("DELETE");
     harness.run();
-    harness.get_by_label("Delete Permanently").click();
+    harness.get_by_label("Delete 3 photos").click();
     harness.run();
     assert_eq!(state.borrow().finish_stage().name(), "report");
     assert!(state.borrow().photos().is_empty(), "every photo was unkept and deleted");
 }
 
-/// Errors become an alert window that stays until Dismiss, and Dismiss is the registry's
+/// Errors become an alert window that stays until OK, and OK is the registry's
 /// `error.dismiss` (the UI never clears engine state directly).
 #[test]
 fn an_error_shows_a_dismissible_alert() {
@@ -445,16 +475,18 @@ fn an_error_shows_a_dismissible_alert() {
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
-        let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images =
+            FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
     harness.run();
     harness.snapshot("error-alert");
     assert_eq!(state.borrow().last_error(), Some("the folder could not be read"));
-    harness.get_by_label("Dismiss").click();
+    harness.get_by_label("OK").click();
     harness.run();
-    assert_eq!(state.borrow().last_error(), None, "Dismiss goes through error.dismiss");
+    assert_eq!(state.borrow().last_error(), None, "OK goes through error.dismiss");
 }
 
 /// Settings opens with ⌘, over whatever is showing, applies immediately through the model, and
@@ -475,7 +507,8 @@ fn the_settings_window_edits_general_and_viewer_through_the_model() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -483,7 +516,7 @@ fn the_settings_window_edits_general_and_viewer_through_the_model() {
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Comma);
     harness.run();
     harness.snapshot("settings-general");
-    harness.get_by_label("Auto-advance after every rating change").click();
+    harness.get_by_label("Go to the next photo").click();
     harness.run();
     assert!(state.borrow().settings().auto_advance, "the General tab writes through the model");
 
@@ -491,7 +524,7 @@ fn the_settings_window_edits_general_and_viewer_through_the_model() {
     harness.run();
     harness.run();
     harness.snapshot("settings-viewer");
-    harness.get_by_label("Zoom lock (keep the loupe's pixels while stepping)").click();
+    harness.get_by_label("Keep the zoom on the next photo").click();
     harness.run();
     assert!(state.borrow().zoom_lock(), "the Viewer tab writes through the model");
 
@@ -519,7 +552,8 @@ fn the_keyboard_tab_records_a_chord_into_the_user_keymap() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
@@ -531,10 +565,11 @@ fn the_keyboard_tab_records_a_chord_into_the_user_keymap() {
     harness.run();
     harness.snapshot("settings-keyboard");
 
-    // Record the second row (→, Next Photo) again as Shift+Cmd+A. It is on screen without
-    // scrolling, unlike the commands further down the list.
-    harness.get_by_label("Right").click();
+    // Record Next photo again as Shift+Cmd+A. It is on screen without scrolling, unlike the
+    // commands further down the list.
+    harness.get_by_label("Next photo: →").click();
     harness.run();
+    harness.snapshot("settings-keyboard-recording");
     let modifiers = egui::Modifiers { command: true, shift: true, ..Default::default() };
     harness.key_press_modifiers(modifiers, egui::Key::A);
     harness.run();
@@ -585,13 +620,14 @@ fn a_card_with_two_rolls_asks_which_shoot_to_open() {
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
         let current = current_id.and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.show(ui, &mut model, &images);
     });
 
     harness.run();
     harness.snapshot("bundle-chooser");
-    harness.get_by_label("DCIM / 100CANON").click();
+    harness.get_by_label("100CANON, DCIM").click();
     harness.run();
     assert_eq!(screen.borrow_mut().take_open_request(), Some(first), "the chosen roll is the open request");
 }
@@ -616,7 +652,8 @@ fn the_filmstrip_follows_the_cursor_and_draws_only_visible_cells() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
-        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.borrow_mut().show(ui, &mut model, &images);
     });
     harness.run();
@@ -632,7 +669,7 @@ fn the_filmstrip_follows_the_cursor_and_draws_only_visible_cells() {
     assert!(harness.query_by_label("filmstrip: IMG_0001.CR3").is_none(), "an off-screen cell is not drawn");
 }
 
-/// A photo the decoder gave up on shows why, in the loupe, instead of "decoding…" for ever.
+/// A photo the decoder gave up on shows why, in the loupe, instead of "Loading…" for ever.
 #[test]
 fn a_photo_that_failed_to_decode_shows_the_reason() {
     let (_sessions, _folder, model) = shoot();
@@ -643,17 +680,19 @@ fn a_photo_that_failed_to_decode_shows_the_reason() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
-        let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &failures };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &failures, ..FrameImages::empty() };
         screen.borrow_mut().show(ui, &mut model, &images);
     });
     harness.run();
+    harness.snapshot("failed-photo");
     assert!(harness.query_by_label("Could not open this photo").is_some(), "the loupe names the failure");
     assert!(harness.query_by_label("IMG_0001.CR3: no embedded preview").is_some(), "and gives the reason");
-    assert!(harness.query_by_label("decoding…").is_none(), "it does not wait for pixels that never come");
+    assert!(harness.query_by_label("Loading…").is_none(), "it does not wait for pixels that never come");
     // The next photo has not failed: it still waits honestly.
     harness.key_press(egui::Key::ArrowRight);
     harness.run();
-    assert!(harness.query_by_label("decoding…").is_some());
+    assert!(harness.query_by_label("Loading…").is_some());
 }
 
 /// Settings → Viewer → Info Panel Fields decides what the Info panel shows.
@@ -671,7 +710,8 @@ fn the_info_panel_shows_only_the_fields_the_user_chose() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
-        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.borrow_mut().show(ui, &mut model, &images);
     });
     harness.run();
@@ -680,7 +720,7 @@ fn the_info_panel_shows_only_the_fields_the_user_chose() {
     assert!(harness.query_by_label("File size").is_some(), "a chosen field shows");
     assert!(harness.query_by_label("Batch").is_some(), "a chosen field shows");
     assert!(harness.query_by_label("Dimensions").is_none(), "a field turned off is not shown");
-    assert!(harness.query_by_label("HISTOGRAM").is_none(), "the histogram turned off is not drawn");
+    assert!(harness.query_by_label("Histogram").is_none(), "the histogram turned off is not drawn");
 }
 
 /// Z is the keyboard's click-zoom: fit to 1:1 at the pane's centre, and back.
@@ -693,7 +733,8 @@ fn z_zooms_the_loupe_to_one_to_one_and_back() {
     let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let current = model.current_photo_id().and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
-        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new() };
+        ui.ctx().set_os(egui::os::OperatingSystem::Mac);
+        let images = FrameImages { current, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
         screen.borrow_mut().show(ui, &mut model, &images);
     });
     harness.run();

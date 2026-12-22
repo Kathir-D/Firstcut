@@ -13,32 +13,18 @@ use firstcut_types::{Histogram, PhotoId};
 
 mod cull;
 mod finish_sheet;
+mod input;
+mod inspector;
+mod marks;
+mod menu;
+mod photos;
 mod settings_screen;
+mod shortcuts;
+mod theme;
 
-pub use cull::CullScreen;
-
-/// Installs the bundled Inter family (D10) as the proportional face.
-///
-/// The three OSes ship different default UI fonts, and M4's snapshots paid for that with a
-/// per-pixel tolerance wide enough to hide real glyph regressions. One font in `assets/`
-/// removes the variable from the picture and makes Windows and Linux draw the same text as
-/// macOS. `egui` selects by family, not by weight, so the regular file is the face; the
-/// medium and semibold files are loaded under their own names for widgets that ask for a
-/// heavier look through `FontId` later.
-pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    for (name, bytes) in [
-        ("inter-regular", &include_bytes!("../../../assets/fonts/Inter-Regular.ttf")[..]),
-        ("inter-medium", &include_bytes!("../../../assets/fonts/Inter-Medium.ttf")[..]),
-        ("inter-semibold", &include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf")[..]),
-    ] {
-        fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
-    }
-    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "inter-regular".to_owned());
-    // Monospace stays egui's bundled face: a proportional UI font is not a code font, and the
-    // shortcut sheet and paths read better in the default monospace.
-    ctx.set_fonts(fonts);
-}
+pub use cull::{CullScreen, PickRequest, WindowChrome};
+pub use menu::{Menu, MenuAction, MenuEntry, MenuItem};
+pub use theme::install_theme;
 
 /// What one frame may paint: the current photo's decoded pixels and the filmstrip's, keyed by
 /// photo id. The app builds this per frame from its own decode cache; a photo it has not paid
@@ -55,15 +41,28 @@ pub struct FrameImages<'a> {
     /// Display-tier pixels by photo id, for screens that show more than the cursor's photo
     /// (Compare). Absent ids fall back to the thumbnail, then to the honest placeholder.
     pub display: &'a HashMap<u64, Arc<egui::ColorImage>>,
+    /// The camera's own preview by photo id: sharper than the thumbnail, there sooner than the
+    /// display tier. The grid and Compare use it.
+    pub previews: &'a HashMap<u64, Arc<egui::ColorImage>>,
     /// Photos the decoder gave up on, with its reason. A photo here with no pixels shows the
-    /// reason instead of "decoding…", which would otherwise wait forever.
+    /// reason instead of "Loading…", which would otherwise wait forever.
     pub failures: &'a HashMap<u64, String>,
+    /// Sharper pixels for the current photo are still on their way.
+    pub loading: bool,
 }
 
 impl FrameImages<'_> {
     /// The frame before anything is decoded (a fresh Welcome, for instance).
     pub fn empty() -> FrameImages<'static> {
-        FrameImages { current: None, thumbs: &EMPTY_THUMBS, histogram: None, display: &EMPTY_THUMBS, failures: &EMPTY_FAILURES }
+        FrameImages {
+            current: None,
+            thumbs: &EMPTY_THUMBS,
+            histogram: None,
+            display: &EMPTY_THUMBS,
+            previews: &EMPTY_THUMBS,
+            failures: &EMPTY_FAILURES,
+            loading: false,
+        }
     }
 }
 

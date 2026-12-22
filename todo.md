@@ -1149,6 +1149,11 @@ README states that only Canon has been tested.
 
 ## 9. UI / UX
 
+> The list below is v1's (SwiftUI). v2 keeps its features and draws them by
+> [docs/ui/design-brief.md](docs/ui/design-brief.md): opaque neutral grays, no glass, a status line
+> in place of the HUD box, and the system menu bar on macOS. AGENTS.md has the rule that an
+> independent reviewer checks every UI change.
+
 Reference: **Finder's Gallery view** (large image, filmstrip underneath, unified toolbar) on macOS 26
 with Liquid Glass. It should be indistinguishable from an Apple app. Always dark.
 

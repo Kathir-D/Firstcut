@@ -60,6 +60,31 @@ instead of deviating.
   reason in the milestone report. A red fix is its own small commit, pushed
   immediately.
 
+## Every UI change gets an independent reviewer (owner directive)
+
+The owner wants a UI that a working photographer takes for a mature commercial tool, and that
+never looks AI-made. The author of a change does not judge that alone.
+
+- **When**: after a change to `docs/ui/design-brief.md`, and after each round of visible UI
+  changes, before the work is called done.
+- **Who**: a new agent that did not write the change. Start a fresh one for each round. If the
+  tool you use cannot start agents, say in the handoff that the review is still open.
+- **What it gets**: real screenshots of the running app at normal window sizes, on real photos,
+  plus the design brief and the reference tools. A summary or the flat-colour snapshots alone are
+  not enough.
+- **What it looks for**: gradients or glows as decoration, a card around everything, pills
+  everywhere, all-caps micro-headings, an accent colour without a meaning, uneven spacing or
+  alignment, filler text, emoji or typed characters as icons, and anything that a professional
+  photographer would object to. It names each fault with its place, and ends with a clear pass or
+  fail. Tell it not to invent faults when a screen is good.
+- **Then**: fix the faults and review again with a new agent, until one passes it. Put the last
+  verdict and anything it still objected to in the handoff.
+- **Photos**: real photos show people and this repository is public. Never commit or upload them,
+  or a screenshot that shows them. The snapshots in `apps/firstcut/tests/snapshots/` use flat
+  colours for this reason. Read each changed snapshot before you accept it.
+- New screens use the sizes, colours and controls in `crates/firstcut-ui/src/theme.rs`. Do not add
+  a colour or a text size in a screen's own file.
+
 ## Parity, not invention
 
 v1's contract docs in `docs/contracts/` describe the behavior being ported
