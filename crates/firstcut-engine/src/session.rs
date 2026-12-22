@@ -1483,6 +1483,7 @@ impl Session {
     /// next one when it is cancelled. The files a cancelled run did not reach stay where they are.
     pub fn execute_finish_with(&self, plan: &firstcut_fileops::FinishPlan, progress: &FinishProgress) -> Result<FinishRun> {
         progress.start(plan.ops.len());
+        let _lock = self.hold_finish_lock();
         self.writer.flush();
         let kept_names =
             if plan.ops.iter().any(|op| op.kind == firstcut_fileops::FileOpKind::WriteList) { self.kept_file_names()? } else { Vec::new() };
@@ -1577,6 +1578,7 @@ impl Session {
     /// [`Session::undo_finish`], reporting to `progress` after each file and stopping before the
     /// next one when it is cancelled. The rest of the run stays in the log for the next undo.
     pub fn undo_finish_with(&self, progress: &FinishProgress) -> Result<FinishUndo> {
+        let _lock = self.hold_finish_lock();
         self.writer.flush();
         let (finish_id, rows) = {
             let state = self.state();
@@ -1766,25 +1768,64 @@ impl Session {
         self.unmark_finish_folders(all.into_iter().filter(|folder| !left.contains(folder)), run)
     }
 
+    /// A file lock that a Finish run and an undo share while they work, so that another app that opens
+    /// the same folder does not take the run for a killed one. The system frees it when an app ends,
+    /// in any way. `None` when the lock cannot be had: the run itself does not need it.
+    fn finish_lock_file(&self) -> Option<fs::File> {
+        // Not the name of the database: that changes with the files in the folder, so with each run.
+        let path = {
+            let state = self.state();
+            state.db.path().with_file_name(format!("{}finish.lock", state.db.identity().db_file_prefix()))
+        };
+        fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()
+    }
+
+    fn hold_finish_lock(&self) -> Option<fs::File> {
+        self.finish_lock_file().filter(|lock| lock.lock_shared().is_ok())
+    }
+
     /// Cleans up after an app that was killed in a Finish run or in its undo: a folder that was
     /// marked and got no file is read again, and a run with nothing to put back leaves the log, so
     /// Undo Finish offers the run before it. Returns whether the folder has to be scanned again.
     fn tidy_killed_finish(&self) -> Result<bool> {
-        let (finish_id, rows) = {
-            let state = self.state();
-            let Some(finish_id) = records::last_finish_id(&state.db)? else { return Ok(false) };
-            (finish_id, records::file_ops(&state.db, finish_id)?)
-        };
-        // Only a killed run or undo leaves such a row. A run that ended has tidied its folders.
-        if !rows.iter().any(|row| row.status == records::FILE_OP_PLANNED || row.status == records::FILE_OP_UNDONE) {
+        if !self.can_have_killed_finish()? {
             return Ok(false);
         }
-        // A finished move counts even when the file has gone: the user can have renamed it there.
-        let unmarked = self.unmark_undone_finish_folders(&rows, |dst, row| row.status == "done" || dst.symlink_metadata().is_ok());
-        if !rows.iter().filter_map(executed_op).any(|op| op.is_done()) {
-            records::clear_file_ops(&self.state().db, finish_id)?;
+        // Without the lock the run can still be at work, in this app or in another one.
+        let Some(_lock) = self.finish_lock_file().filter(|lock| lock.try_lock().is_ok()) else {
+            return Ok(false);
+        };
+        let state = self.state();
+        let Some(finish_id) = records::last_finish_id(&state.db)? else { return Ok(false) };
+        let here = |path: &str| Path::new(path).symlink_metadata().is_ok();
+        let mut rows = records::file_ops(&state.db, finish_id)?;
+        for row in &mut rows {
+            // Undo put the file back and was killed before it could write that down.
+            if row.status == "done" && row.kind == "move" && here(&row.src) && !row.dst.as_deref().is_some_and(here) {
+                records::set_file_op_status(&state.db, row.id, records::FILE_OP_UNDONE, None)?;
+                row.status = records::FILE_OP_UNDONE.to_string();
+            }
         }
-        Ok(unmarked)
+        // A planned file that is still at its old path was not reached. One that is not there can be
+        // on a disk that is not connected now, so its row stays for a later undo.
+        let over = rows.iter().all(|row| match row.status.as_str() {
+            "done" => false,
+            records::FILE_OP_PLANNED => here(&row.src) && !row.dst.as_deref().is_some_and(here),
+            _ => true,
+        });
+        if over {
+            records::clear_file_ops(&state.db, finish_id)?;
+        }
+        drop(state);
+        // A finished move counts even when the file has gone: the user can have renamed it there.
+        Ok(self.unmark_undone_finish_folders(&rows, |dst, row| row.status == "done" || dst.symlink_metadata().is_ok()))
+    }
+
+    /// Whether the last run can have been killed, or its undo. Most folders have no run at all, and
+    /// then an open makes no lock file.
+    fn can_have_killed_finish(&self) -> Result<bool> {
+        let state = self.state();
+        Ok(records::last_finish_id(&state.db)?.is_some())
     }
 
     /// Re-reads the folder after files have moved: the session's idea of where things are is
@@ -3223,6 +3264,67 @@ mod tests {
             assert!(!session.can_undo_finish());
             assert!(session.undo_finish().unwrap().nothing_to_undo, "the dead run does not block an earlier one");
         }
+    }
+
+    /// Undo put every file back and was killed before it wrote down the last one.
+    #[test]
+    fn an_undo_that_was_killed_at_its_last_row_does_not_leave_a_folder_hidden() {
+        let (folder, sessions, session) = shoot_with_mine();
+        let run = session.execute_finish(&session.plan_finish(&subfolder_options("Mine")).unwrap()).unwrap();
+        rewind(&session, &run, "Mine", records::FILE_OP_UNDONE);
+        let first = records::file_ops(&session.state().db, run.finish_id).unwrap()[0].id;
+        records::set_file_op_status(&session.state().db, first, "done", None).unwrap();
+        drop(session);
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        assert_eq!(session.snapshot().photos.len(), 6);
+        assert!(!session.can_undo_finish());
+    }
+
+    /// The first file went to another disk, the app was killed, and the next open is without the disk.
+    #[test]
+    fn a_disk_that_is_away_at_open_does_not_cost_the_undo() {
+        let folder = six_jpegs();
+        let sessions = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let (out, away) = (disk.path().join("Volume"), disk.path().join("away"));
+        fs::create_dir(&out).unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        let run = session.execute_finish(&session.plan_finish(&subfolder_options(out.to_str().unwrap())).unwrap()).unwrap();
+        let rows = records::file_ops(&session.state().db, run.finish_id).unwrap();
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                fs::rename(row.dst.as_deref().unwrap(), &row.src).unwrap();
+            }
+            records::set_file_op_status(&session.state().db, row.id, records::FILE_OP_PLANNED, None).unwrap();
+        }
+        drop(session);
+
+        fs::rename(&out, &away).unwrap();
+        drop(Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap());
+        fs::rename(&away, &out).unwrap();
+        let session = Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        assert!(session.can_undo_finish());
+        assert!(session.undo_finish().unwrap().summary.is_clean());
+        assert_eq!(session.snapshot().photos.len(), 6);
+    }
+
+    /// While a run holds its lock, another open leaves its log and its markers alone.
+    #[test]
+    fn a_second_open_does_not_tidy_a_run_that_is_at_work() {
+        let (folder, sessions, session) = shoot_with_mine();
+        let run = session.execute_finish(&session.plan_finish(&subfolder_options("Mine")).unwrap()).unwrap();
+        rewind(&session, &run, "Mine", records::FILE_OP_PLANNED);
+        let marker = folder.path().join("Mine").join(firstcut_meta::meta::FINISH_MARKER);
+        let lock = session.hold_finish_lock().unwrap();
+        // The files change while a run works, and the database file gets another name with them.
+        fs::copy(folder.path().join("IMG_0002.JPG"), folder.path().join("IMG_0007.JPG")).unwrap();
+        drop(Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap());
+        assert!(marker.exists());
+        assert!(!records::file_ops(&session.state().db, run.finish_id).unwrap().is_empty());
+        drop(lock);
+        drop(Session::open_in(folder.path(), sessions.path(), Arc::new(NoListener)).unwrap());
+        assert!(!marker.exists());
+        assert!(records::file_ops(&session.state().db, run.finish_id).unwrap().is_empty());
     }
 
     /// The day folder is opened on its own, and as a part of the whole shoot. Both finish into it.
