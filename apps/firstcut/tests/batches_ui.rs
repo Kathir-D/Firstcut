@@ -3,6 +3,8 @@
 //! one photo.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+mod shared;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -80,7 +82,7 @@ impl App {
             let pixels = [shade / 2, shade, shade / 2 + 20, 255].repeat(size[0] * size[1]);
             bank.insert(photo.meta.id.0, Arc::new(egui::ColorImage::from_rgba_unmultiplied(size, &pixels)));
         }
-        let mut harness = Harness::builder().with_size(egui::vec2(width, height)).build_ui(move |ui| {
+        let mut harness = Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(width, height)).build_ui(move |ui| {
             let mut model = model.borrow_mut();
             let current = model.current_photo_id().and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
             ui.ctx().set_os(egui::os::OperatingSystem::Mac);

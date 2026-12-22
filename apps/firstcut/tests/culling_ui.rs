@@ -12,6 +12,8 @@
 //! at file scope.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+mod shared;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -70,7 +72,7 @@ fn the_culling_screen_shows_the_strip_and_rates_through_keys() {
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
@@ -161,7 +163,7 @@ fn the_clipping_overlay_marks_highlight_clipped_pixels() {
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
@@ -186,7 +188,7 @@ fn the_open_folder_dialog_takes_a_path() {
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
@@ -229,7 +231,7 @@ fn the_welcome_screen_lists_recent_shoots_and_asks_to_resume() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let empty = HashMap::new();
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         ui.ctx().set_os(egui::os::OperatingSystem::Mac);
@@ -256,7 +258,7 @@ fn the_whole_batch_reject_asks_first_and_flags_every_frame() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let bank = bank(&state.borrow(), &[(160, 32, 32), (32, 96, 160), (32, 160, 96)]);
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
@@ -291,7 +293,7 @@ fn the_finish_sheet_moves_the_shoot_and_undoes_it() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let bank = bank(&state.borrow(), &[(160, 32, 32), (32, 96, 160), (32, 160, 96)]);
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
@@ -384,7 +386,7 @@ fn a_background_finish_reaches_its_report_and_the_summary_offers_the_undo() {
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
     let bank = bank(&state.borrow(), &[(160, 32, 32), (32, 96, 160), (32, 160, 96)]);
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         if listening.get() {
             model.drain_session_messages();
@@ -452,7 +454,7 @@ fn the_finish_sheet_shows_the_typed_gate_for_a_permanent_delete() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let bank = bank(&state.borrow(), &[(160, 32, 32), (32, 96, 160), (32, 160, 96)]);
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
@@ -497,7 +499,7 @@ fn an_error_shows_a_dismissible_alert() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let empty: HashMap<u64, Arc<egui::ColorImage>> = HashMap::new();
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         ui.ctx().set_os(egui::os::OperatingSystem::Mac);
@@ -527,7 +529,7 @@ fn the_settings_window_edits_general_and_viewer_through_the_model() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let bank = bank(&state.borrow(), &[(160, 32, 32), (32, 96, 160), (32, 160, 96)]);
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
@@ -572,7 +574,7 @@ fn the_keyboard_tab_records_a_chord_into_the_user_keymap() {
     let screen = std::cell::RefCell::new(CullScreen::new());
     let bank = bank(&state.borrow(), &[(160, 32, 32), (32, 96, 160), (32, 160, 96)]);
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
@@ -640,7 +642,7 @@ fn a_card_with_two_rolls_asks_which_shoot_to_open() {
     let second = PathBuf::from("/card/DCIM/101CANON");
     screen.borrow_mut().ask_bundle(vec![first.clone(), second]);
 
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let mut screen = screen.borrow_mut();
         let current_id = model.current_photo_id();
@@ -676,7 +678,7 @@ fn the_filmstrip_follows_the_cursor_and_draws_only_visible_cells() {
     let bank = bank(&model, &[(160, 32, 32), (32, 96, 160)]);
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         ui.ctx().set_os(egui::os::OperatingSystem::Mac);
         let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
@@ -719,7 +721,7 @@ fn a_photo_that_failed_to_decode_shows_the_reason() {
     let failures = HashMap::from([(current.0, "/shoot/IMG_0001.CR3 (Display): /shoot/IMG_0001.CR3: has no embedded JPEG to display".to_string())]);
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         ui.ctx().set_os(egui::os::OperatingSystem::Mac);
         let images = FrameImages { current: None, thumbs: &empty, histogram: None, display: &empty, failures: &failures, ..FrameImages::empty() };
@@ -752,7 +754,7 @@ fn the_info_panel_shows_only_the_fields_the_user_chose() {
     model.set_viewer_settings(viewer);
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         ui.ctx().set_os(egui::os::OperatingSystem::Mac);
         let images = FrameImages { current: None, thumbs: &bank, histogram: None, display: &bank, failures: &HashMap::new(), ..FrameImages::empty() };
@@ -774,7 +776,7 @@ fn z_zooms_the_loupe_to_one_to_one_and_back() {
     let bank = bank(&model, &[(160, 32, 32)]);
     let state = std::cell::RefCell::new(model);
     let screen = std::cell::RefCell::new(CullScreen::new());
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
+    let mut harness = egui_kittest::Harness::builder().renderer(shared::renderer()).with_size(egui::vec2(1200.0, 760.0)).build_ui(|ui| {
         let mut model = state.borrow_mut();
         let current = model.current_photo_id().and_then(|id| bank.get(&id.0).map(|pixels| (id, pixels)));
         ui.ctx().set_os(egui::os::OperatingSystem::Mac);
