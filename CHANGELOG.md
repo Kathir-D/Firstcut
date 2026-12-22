@@ -59,6 +59,15 @@ sweep (§4.5) is enforced across the workspace.
   position, the rating and the shoot counts are on one line under the photo. Open Folder uses the
   system panel, and File → Open Path… takes a typed path. C steps through compare 2, compare 3
   and the loupe.
+- Plays batching, the new default: a batch is one play from snap to whistle with the celebration
+  after it, and the shots between plays are small batches. Bursts stays as the second mode. The
+  first open of a folder asks how to batch and how to rate; a later open does not. Folders culled
+  before keep their bursts and ratings.
+- A Batches overview (B) shows one cover for each batch, and ⌘L goes to a batch by its number.
+  File has Open Recent and Close Folder (⌘W); a reopened folder resumes on the same photo.
+- Two folders with the same file names each show their own pictures. Before, the second folder
+  could show the first one's pictures from the cache. Undo Finish puts photos back in the
+  batches they left.
 - Windows: the release app has no console window and the exe is signed before it is zipped.
 - Native folder picker via `rfd`, including camera-card roots with multiple rolls asking
   “Choose a Shoot”.

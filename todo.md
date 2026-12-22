@@ -204,12 +204,19 @@ below is struck through where finished, and what remains is either in [§0.2](#0
 > - CI runs on `main` too, a tag is packaged only after the 3-OS gate passes, and the workspace
 >   version is `2.0.0`.
 >
-> **Open for the owner before or after the merge:** the features asked for on 2026-10-14 exist only
-> in the Swift app on `origin/autopilot/firstcut-fixes` (Plays batching mode, first-open prompt, Go
-> to Batch and the batch overview, C as a compare cycle, Open Recent, Close Folder). They are not in
-> v2. `Casks/firstcut.rb` is v1's: `cargo xtask package` writes the real cask, but that one does not
-> clear the quarantine flag as v1's did, and the app is not notarized. On Linux, Move to Trash uses
-> `~/.Trash`, which desktop trash folders do not show. The UI redesign is on branch `ui-redesign`.
+> **2026-12-22 update — the October features.** Branch `october-features` (it includes
+> `ui-redesign` and lands after it) has everything the owner asked for on 2026-10-14: Plays and
+> Bursts, the first-open question, the Batches overview, Go to Batch, the C cycle, Open Recent and
+> Close Folder. Batch counts in the app with picture signatures, Game3KC: Plays 113, Bursts 195.
+> Boundary F1 of **Bursts** against the owner's 2026-10-14 answers, metadata only: Game1JENKS
+> 93.5%, Gane2NC 92.1%, Game3KC 92.4%, Game4VRE 90.3%. Those answers were given for burst
+> boundaries before Plays existed, so **there is no score for Plays yet**: the owner must label
+> plays first. An agent must not make those labels.
+>
+> **Open for the owner before or after the merge:** the Plays labels above. `Casks/firstcut.rb` is
+> v1's: `cargo xtask package` writes the real cask, but that one does not clear the quarantine
+> flag as v1's did, and the app is not notarized. On Linux, Move to Trash uses
+> `~/.Trash`, which desktop trash folders do not show.
 >
 > **2026-12-21 update — a fresh-open stress test, and what it fixed.** 26 commits,
 > `111b2f8`…`80eeec5`. The goal was to prove a cold, fresh open goes through real CR3 shoots

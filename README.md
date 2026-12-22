@@ -25,7 +25,8 @@ you ask for it.
 
 | Area | Status |
 | --- | --- |
-| Open a shoot, scan it, split it into bursts | Works; boundary ground truth is still an owner check |
+| Open a shoot, scan it, split it into plays or bursts | Works; boundary ground truth is still an owner check |
+| Batches overview, Go to Batch, Open Recent, Close Folder with resume | Works |
 | Loupe, grid, 2/3/4-up compare, synced zoom | Works |
 | AF points, clipping overlays, histogram, info panel | Works; thresholds come from Settings |
 | Stars and Keep modes, undo/redo, Reject Whole Batch (opt-in) | Works; Reject Whole Batch only flags unrated frames |
@@ -114,7 +115,8 @@ artifact names, the Linux glibc floor and the optional signing variables.
 The shipped map and every cheat-sheet row are generated from
 `crates/firstcut-engine/resources/DefaultKeymap.json`; Settings → Keyboard records a new
 chord and writes `keymap.json`. The common ones: arrows move, `0`–`5` rate, `P` picks,
-`X` rejects, `G` grid, `C` compare, `Z` toggles zoom, `H` HUD, `I` info, `J` clipping,
+`X` rejects, `G` grid, `C` steps through compare, `B` batches, `⌘L` go to batch,
+`⌘W` closes the folder, `Z` toggles zoom, `H` HUD, `I` info, `J` clipping,
 `⌘,` Settings, `⌘↩` Finish.
 
 ## Documentation

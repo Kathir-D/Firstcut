@@ -59,6 +59,11 @@ request may still have run, so read `engine.state` before retrying a mutation.
 shows. `ui.clickWidget` matches the same accessible names `ui.widgets` lists;
 for example `filmstrip: IMG_0003.CR3` or `Rate 4 stars`.
 
+A folder that was never opened waits for `folder.setUp` (`engine.state` has `"setupPending": true`);
+send it `{"batchBy": "plays"|"bursts", "rateWith": "stars"|"keep"}`. Related commands: `file.close`,
+`file.recents`, `batch.goto {"index": n}` (from 0), `engine.batches`, and
+`settings.batchingMode {"mode": "plays"|"bursts"}`.
+
 ## Example
 
 ```sh

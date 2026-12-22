@@ -128,7 +128,7 @@ close, minimise and zoom buttons sit at the left of the toolbar. An empty part o
 the window, and a double-click zooms it. In full screen the toolbar uses the full width. Windows and
 Linux keep a normal title bar and a menu row.
 
-**Toolbar.** Left: previous and next batch, then the shoot name with "Batch 4 of 157" below it.
+**Toolbar.** Left: open a folder, previous and next batch, then the shoot name with "Batch 4 of 157" below it.
 Right: Stars or Keep, the view switch, the inspector button, and Finish. All are gray. The one that
 is on has a lighter plate. Below a width of 720 the Stars or Keep switch goes first; the Photo menu
 has it too.
@@ -161,11 +161,20 @@ Canon body. A small switch changes it to red, green and blue.
 
 ## 4. The other screens
 
-**Welcome.** The name, one button to open a folder, and the last eight shoots with their
-number of photos. Two shoots with the same name also show the folder they are in.
+**Welcome.** The name, one button to open a folder, a quieter one for a typed path, and the last
+eight shoots with their number of photos. File → Open Recent has the same shoots. Two shoots with the same name also show the folder they are in.
 
-**Open Folder.** The system's own panel. "Open Path…" in the File menu takes a typed path. A memory
+**Open Folder.** The system's own panel. "Open Path…" in the File menu takes a typed path: it
+lists the folders that match and says so below the field when there is no such folder. A memory
 card with more than one shoot asks which one to open.
+
+**First open.** A folder that was never opened asks two things over the darkened photo: "Batch by"
+(Plays or Bursts) and "Rate with" (Stars or Keep). Return accepts. There is no Cancel, because each
+answer can be changed later. A folder that was opened before does not ask.
+
+**Batches.** `B` or the last button of the view switch. One cover for each batch, with its number and
+time, then its photos. The arrows move without a visit to the batch, Return opens it, and the rating
+keys do nothing here. `⌘L` asks for a batch number from any view.
 
 **Dialogs.** The title at the top left, the buttons at the bottom right, the default button last.
 Return presses the default button and Escape cancels. A dialog that is taller than the window
@@ -199,10 +208,7 @@ problem and one button. No illustration.
 
 ## 5. Not in this work
 
-These decisions of the owner (2026-10-14) need new batching logic, so they are not part of the UI
-redesign: Plays and Bursts, the question at the first open, the Batches overview, and Go to Batch
-(⌘L). The redesign does include the Keep-mode rings, the C cycle and the brightness histogram.
-`⇧X` already leaves rated photos alone.
+The second round of the boundary review (the owner labels Plays boundaries by eye) and notarization.
 
 ## 6. Review
 

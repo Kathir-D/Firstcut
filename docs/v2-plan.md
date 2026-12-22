@@ -28,7 +28,9 @@ Also decided here: the macOS-26 Liquid Glass presentation is dropped. The v2 loo
 and neutral, and renders the same on all three OSes (D10; `docs/ui/design-brief.md`).
 
 Not v2: new features. The branch is a **port + re-platform to full parity** with the v1.0
-feature list. The owner merges `v2` into `main` by fast-forward when done; `main` never
+feature list. One divergence, approved by the owner on 2026-12-22: the features asked for on
+2026-10-14 (D14, D15, the Batches overview, Go to Batch, Open Recent and Close Folder) land in v2
+before the merge, because they existed only in the Swift app. The owner merges `v2` into `main` by fast-forward when done; `main` never
 receives partial v2 state.
 
 ## 2. Decisions (owner and agent, all settled)
@@ -49,6 +51,7 @@ receives partial v2 state.
 | D12 | Exact RAW presentation | **Progressive, never a blank loupe** | The display-sized embedded preview paints first; the sensor develop replaces it in place when it lands. Exact RAW is still a tier of its own and the timing row below measures the develop itself, not the first frame |
 | D13 | Held-arrow navigation (owner directive, 2026-10-22, revised 2026-10-26) | **Fast `PRVW` tier + long display prefetch + deferred exact develop + zero-copy handoff** | A held arrow key moves every 33–50 ms, faster than the ~57–68 ms full embedded-preview decode and much faster than the ~0.26 s sensor develop. The loupe paints the camera's 1620×1080 `PRVW` JPEG in ~6–8 ms (prefetched four behind/eight ahead), then the sharp display replaces it. The display tier is prefetched 32 ahead/12 behind inside the current batch, plus eight-frame heads of the neighbouring batches, because eight display workers (the automatic cap on this 8-core M1 Pro) measure 89.4 frames/s at 2048 px and 82.4 at the 3240 px 4K fit (4.1–4.5× the 20 Hz budget; the 5076 px 6K fit still measures 62.4 frames/s). The exact develop is queued only after the cursor rests for 250 ms. Display requests are fitted to the pane's physical width×height, and the decoder picks the smallest embedded JPEG that covers that target: a 3:2 photo on a 16:9 4K pane is 3240 px (not the screen's 3840), while a 1440×900 1x laptop pane asks for 1350 px, which the 1620 px `PRVW` already covers, so the 6000×4000 entropy decode is skipped (638 frames/s on Game1JENKS and 581 on Game3KC with eight workers). A 2× zoom asks for 2700 px, not the whole sensor. The decoded RGBA buffer is allocated 4-byte aligned and the decode worker adopts it as egui's `Color32` without a per-pixel conversion; a texture that fits the device limit shares the decoder's `Arc` instead of cloning it, keeping a 4.1 ms conversion and a 0.6 ms copy off the paint thread per 3240×2160 frame. Progress is never cancelled by navigation and exact is never allowed to starve it |
 | D14 | Batching mode (owner, 2026-10-14; ported 2026-12-22) | **Plays by default, Bursts as the second mode** | A play is snap to whistle plus the celebration right after. The mode belongs to the folder. The first open of a folder asks how to batch and how to rate; a later open does not ask. A folder culled before this change keeps its bursts and is not asked. A mode change cuts only the batches that the user has not visited |
+| D15 | Compare keys (owner, 2026-10-14; ported 2026-12-22) | **C steps 2-up, 3-up, off** | 2-up is this photo and the next; 3-up adds the previous one. 4-up is not in the cycle, but it keeps its direct key `⌥⇧C`, and `⌥C` still opens 3-up, so user keymap files keep working. New default keys (`⌘W`, `⌘L`, `B`) give way to a key that the user bound before |
 
 ## 3. What survives, what dies
 
