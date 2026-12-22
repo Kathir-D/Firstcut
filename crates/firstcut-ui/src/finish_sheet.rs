@@ -11,19 +11,21 @@
 //! The steps are Summary, Choose, Check, then the run and its report. Every step has one default
 //! button on the right that Return presses, except the one that deletes files for good.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use egui::{Align, Label, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
 use firstcut_engine::finish::{
     FileOpKind, FinishOptions, FinishPlan, FinishReport, FinishStage, FinishSummary, KeptAction, TYPED_CONFIRMATION, UnkeptAction, kept_needs_path,
     resolve_destination, unkept_needs_path,
 };
-use firstcut_engine::model::Model;
+use firstcut_engine::model::{GeneralSettings, Model};
 use firstcut_engine::registry::dispatch;
-use firstcut_types::Tier;
+use firstcut_types::{RatingMode, Tier};
 use serde_json::{Value as Json, json};
 
 use crate::cull::PickRequest;
+use crate::marks::Picks;
 use crate::theme::{self, Emphasis, button, dialog_buttons, plural};
 
 const WIDTH: f32 = 560.0;
@@ -84,16 +86,21 @@ impl FinishSheet {
         }
         let enter = !fresh && theme::return_pressed(ctx);
 
+        let picks = Picks::of(model.photos().iter().map(|photo| &photo.rating), model.settings());
+        let picks_warning = picks.warning(model.settings());
         let mut asked = Asked::default();
         let title = title(&stage, model.folder_name());
         theme::dialog(ctx, "finish", WIDTH, &title, |ui| match &stage {
             FinishStage::Hidden => {}
             FinishStage::Confirm => confirm_step(ui, enter, &mut asked),
-            FinishStage::Summary(summary) => summary_step(ui, summary, enter, &mut asked),
+            FinishStage::Summary(summary) => summary_step(ui, summary, model.settings(), (picks, picks_warning.as_deref()), enter, &mut asked),
             FinishStage::Options { summary, options } => options_step(ui, summary, options, model.folder(), enter, &mut asked),
             FinishStage::DryRun { summary, plan, requires_typed_confirmation, .. } => {
                 let typed = requires_typed_confirmation.then_some(&mut self.typed);
-                check_step(ui, summary, plan, model.folder(), typed, enter, &mut asked);
+                // The plan names files from the session's folder, which has its symlinks resolved. The
+                // folder as it was opened can be spelled in another way.
+                let folder = model.session_root().map(firstcut_engine::session::Session::folder);
+                check_step(ui, summary, plan, (folder, picks_warning.as_deref()), typed, enter, &mut asked);
             }
             FinishStage::Running { done, total, stopping, .. } => running_step(ui, (*done, *total), *stopping, &mut asked),
             FinishStage::Report { report, .. } => report_step(ui, report, &self.ran, enter, &mut asked),
@@ -173,7 +180,14 @@ fn confirm_step(ui: &mut Ui, enter: bool, asked: &mut Asked) {
     });
 }
 
-fn summary_step(ui: &mut Ui, summary: &FinishSummary, enter: bool, asked: &mut Asked) {
+fn summary_step(
+    ui: &mut Ui,
+    summary: &FinishSummary,
+    settings: &GeneralSettings,
+    (picks, picks_warning): (Picks, Option<&str>),
+    enter: bool,
+    asked: &mut Asked,
+) {
     paragraph(ui, &format!("{} in {}", plural(summary.total_photos, "photo"), plural(summary.batch_count, "batch")));
     ui.add_space(4.0);
     ui.scope(|ui| {
@@ -181,10 +195,22 @@ fn summary_step(ui: &mut Ui, summary: &FinishSummary, enter: bool, asked: &mut A
         count_row(ui, "Kept", summary.kept_count(), 0.0);
         theme::divider(ui);
         count_row(ui, "Not kept", summary.unkept_count(), 0.0);
-        for (tier, name) in [(Tier::Good, "Good"), (Tier::Maybe, "Maybe"), (Tier::Unrated, "Unrated"), (Tier::Rejected, "Rejected")] {
-            count_row(ui, name, summary.count(tier), 16.0);
+        // In stars, because stars are what the user gave. Keep mode has no such photos.
+        if settings.rating_mode == RatingMode::Stars {
+            let good = if firstcut_types::clamp_keep_stars(settings.keep_stars) > 4 { "3 or 4 stars" } else { "3 stars" };
+            count_row(ui, good, summary.count(Tier::Good), 16.0);
+            count_row(ui, "1 or 2 stars", summary.count(Tier::Maybe), 16.0);
         }
+        if picks.unrated > 0 {
+            count_row(ui, "Picked, not rated", picks.unrated, 16.0);
+        }
+        count_row(ui, "Unrated", summary.count(Tier::Unrated).saturating_sub(picks.unrated), 16.0);
+        count_row(ui, "Rejected", summary.count(Tier::Rejected), 16.0);
     });
+    if let Some(text) = picks_warning {
+        ui.add_space(4.0);
+        theme::warning(ui, text, theme::AMBER);
+    }
     if summary.unvisited_batches > 0 {
         ui.add_space(4.0);
         let verb = if summary.unvisited_batches == 1 { "was" } else { "were" };
@@ -325,7 +351,7 @@ fn check_step(
     ui: &mut Ui,
     summary: &FinishSummary,
     plan: &FinishPlan,
-    folder: Option<&Path>,
+    (folder, picks_warning): (Option<&Path>, Option<&str>),
     typed: Option<&mut String>,
     enter: bool,
     asked: &mut Asked,
@@ -338,7 +364,10 @@ fn check_step(
     if plan.is_empty() {
         ui.label(theme::body("There is nothing to do with these choices."));
     }
-    for line in plan_lines(plan, false) {
+    let lines = plan_lines(plan, false);
+    // One line above already says where every file goes; then the list is only names.
+    let one_place = lines.len() == 1;
+    for line in lines {
         ui.add(Label::new(theme::strong(line)).wrap());
     }
     if plan.bytes_to_copy > 0 {
@@ -348,10 +377,13 @@ fn check_step(
     // window.
     // The sheet says the omitted one in its own words, next to the word to type.
     let warnings: Vec<&String> = plan.warnings.iter().filter(|warning| *warning != "Deleting permanently cannot be undone").collect();
-    if !warnings.is_empty() {
+    if !warnings.is_empty() || picks_warning.is_some() {
         ui.add_space(4.0);
         ScrollArea::vertical().id_salt("finish-warnings").max_height(84.0).show(ui, |list| {
             list.spacing_mut().item_spacing.y = 4.0;
+            if let Some(text) = picks_warning {
+                theme::warning(list, text, theme::AMBER);
+            }
             for warning in warnings {
                 let (text, matters) = readable(warning, folder);
                 if matters {
@@ -367,7 +399,9 @@ fn check_step(
         egui::Frame::new().fill(theme::FIELD).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |list| {
             list.set_width(list.available_width());
             list.spacing_mut().item_spacing.y = 0.0;
-            let height = if typed.is_some() { LIST_HEIGHT - 60.0 } else { LIST_HEIGHT };
+            // A short window gets a shorter list, so the buttons stay on screen.
+            let room = (list.ctx().content_rect().height() - 380.0).clamp(LIST_ROW * 2.0, LIST_HEIGHT);
+            let height = if typed.is_some() { (room - 60.0).max(LIST_ROW * 2.0) } else { room };
             ScrollArea::vertical().id_salt("finish-operations").max_height(height).auto_shrink([false, true]).show_rows(
                 list,
                 LIST_ROW,
@@ -381,9 +415,11 @@ fn check_step(
                                 (Some(to), FileOpKind::Move | FileOpKind::Copy) => format!("{} {}", verb(&op.kind), parent_name(to)),
                                 _ => verb(&op.kind).to_string(),
                             };
-                            line.with_layout(Layout::right_to_left(Align::Center), |line| {
-                                line.add(Label::new(theme::secondary(after)).truncate());
-                            });
+                            if !one_place {
+                                line.with_layout(Layout::right_to_left(Align::Center), |line| {
+                                    line.add(Label::new(theme::secondary(after)).truncate());
+                                });
+                            }
                         });
                     }
                 },
@@ -423,10 +459,10 @@ fn check_step(
     });
 }
 
-/// "Move 1,384 files to “_Not kept”": one line for each kind of work and each folder it goes to.
-/// The counts are files, because a photo can bring its sidecar and its JPEG along.
+/// "Move 90 photos and 9 .xmp files to “_Not kept”": one line for each kind of work and each
+/// folder it goes to. The photos come first, because that is the number the sheet showed before.
 fn plan_lines(plan: &FinishPlan, past: bool) -> Vec<String> {
-    let mut groups: Vec<(FileOpKind, String, usize)> = Vec::new();
+    let mut groups: Vec<(FileOpKind, String, Files)> = Vec::new();
     for op in &plan.ops {
         let place = match (&op.kind, &op.to) {
             (FileOpKind::Move | FileOpKind::Copy, Some(to)) => parent_name(to),
@@ -434,24 +470,62 @@ fn plan_lines(plan: &FinishPlan, past: bool) -> Vec<String> {
             _ => String::new(),
         };
         match groups.iter_mut().find(|(kind, folder, _)| *kind == op.kind && *folder == place) {
-            Some((_, _, count)) => *count += 1,
-            None => groups.push((op.kind.clone(), place, 1)),
+            Some((_, _, files)) => files.add(&op.from),
+            None => {
+                let mut files = Files::default();
+                files.add(&op.from);
+                groups.push((op.kind.clone(), place, files));
+            }
         }
     }
     groups
         .into_iter()
-        .map(|(kind, place, count)| {
-            let files = plural(count, "file");
+        .map(|(kind, place, moved)| {
+            let files = moved.words();
             match kind {
                 FileOpKind::Move => format!("{} {files} to “{place}”", if past { "Moved" } else { "Move" }),
                 FileOpKind::Copy => format!("{} {files} to “{place}”", if past { "Copied" } else { "Copy" }),
                 FileOpKind::Trash => format!("{} {files} to the Trash", if past { "Moved" } else { "Move" }),
                 FileOpKind::Delete => format!("{} {files} for good", if past { "Deleted" } else { "Delete" }),
-                FileOpKind::MarkRejected => format!("{} {} as rejected", if past { "Marked" } else { "Mark" }, plural(count, "photo")),
+                FileOpKind::MarkRejected => format!("{} {} as rejected", if past { "Marked" } else { "Mark" }, plural(moved.photos.len(), "photo")),
                 FileOpKind::WriteList => format!("{} the list “{place}”", if past { "Wrote" } else { "Write" }),
             }
         })
         .collect()
+}
+
+/// The files of one line of the plan, told apart the way a photographer counts them.
+#[derive(Default)]
+struct Files {
+    /// The path of each photo without its ending: a RAW file and its JPEG are one photo.
+    photos: HashSet<PathBuf>,
+    paired: usize,
+    sidecars: usize,
+}
+
+impl Files {
+    fn add(&mut self, path: &str) {
+        let path = Path::new(path);
+        if path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("xmp")) {
+            self.sidecars += 1;
+        } else if !self.photos.insert(path.with_extension("")) {
+            self.paired += 1;
+        }
+    }
+
+    /// "90 photos, 90 paired files and 9 .xmp files". What is zero is left out.
+    fn words(&self) -> String {
+        let parts: Vec<String> = [(self.photos.len(), "photo"), (self.paired, "paired file"), (self.sidecars, ".xmp file")]
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, noun)| plural(count, noun))
+            .collect();
+        match parts.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, before)) => format!("{} and {last}", before.join(", ")),
+            None => plural(0, "file"),
+        }
+    }
 }
 
 /// A line from the plan as the sheet shows it: paths inside the shoot without the long way to it,
@@ -706,4 +780,21 @@ fn bytes_label(bytes: u64) -> String {
     }
     let suffix = UNITS.get(unit).copied().unwrap_or("B");
     if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {suffix}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Files;
+
+    #[test]
+    fn the_check_counts_photos_before_files() {
+        let words = |paths: &[&str]| {
+            let mut files = Files::default();
+            paths.iter().for_each(|path| files.add(path));
+            files.words()
+        };
+        assert_eq!(words(&["/a/1.CR3", "/a/2.CR3", "/a/2.xmp"]), "2 photos and 1 .xmp file");
+        assert_eq!(words(&["/a/1.CR3", "/a/1.JPG", "/a/1.xmp"]), "1 photo, 1 paired file and 1 .xmp file");
+        assert_eq!(words(&["/a/1.CR3", "/b/1.CR3"]), "2 photos", "the same name in two folders is two photos");
+    }
 }

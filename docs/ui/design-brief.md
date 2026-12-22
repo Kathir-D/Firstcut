@@ -81,7 +81,7 @@ Nothing is smaller than 12, except inside a key cap. macOS uses 13 for body text
   file operation. Colour labels use their own five colours.
 - The selected photo has a gray plate, not a colour.
 - **Overlays.** Focus points are white with a dark outline. Clipped highlights are red and clipped
-  shadows are blue, as in Lightroom and Capture One. They fill the clipped area inside the photo. A
+  shadows are blue, as in Lightroom and Capture One. They mark each clipped pixel inside the photo. A
   reject is a cross outside the photo, so the two do not look the same.
 - **Keyboard focus** is a light gray outline of 1.5 points around the control.
 
@@ -113,7 +113,7 @@ photo. With auto-advance on, the strip shows the mark on the photo that was just
 
 Lucide (ISC licence), a small subset in one font file. An icon has one meaning. Every icon button
 has a tooltip with its name and its key. Stars, flags and the reject cross are glyphs from the same
-file, not text characters.
+file, not text characters. An icon is centred by its ink, not by the box of its glyph.
 
 ### Words
 
@@ -136,13 +136,17 @@ has it too.
 **Loupe.** The photo and nothing on top of it. Overlays appear only when the user turns them on.
 
 **Zoom and sharpness.** Z, or a click, goes to 100% (one photo pixel on one screen pixel) and back.
+A click zooms at the pointer. Z zooms at the camera's focus point, or at the centre when the file has
+none, because the focus is what the user checks at 100%.
 The scroll wheel zooms at the pointer and a drag moves the photo. "Keep zoom on next photo" holds
 the zoom and the place, so the user can compare eyes from frame to frame. The status line shows the
 zoom in percent when it is not "fit". If only a soft preview is ready, the status line says "Loading
 full detail…" after a quarter of a second, so nobody judges sharpness on a soft image.
 
 **Status line.** Left: file name and exposure. Centre: the rating of the current photo, or
-"Unrated". Right: the position in the batch and the counts of the shoot. It replaces the black box
+"Unrated". Right: the position in the batch and the counts of the shoot. A photo with a pick and
+no rating counts as "picked", not as "unrated". Photos below a keep are one count in the user's own
+unit: "3 under 4 stars". A narrow window drops the counts, then the aperture, then the ISO. It replaces the black box
 that covered the photo. H still shows and hides the counts.
 
 **Filmstrip.** Each frame keeps its own shape. The gaps are equal. A thin line separates two
@@ -153,7 +157,7 @@ size does not change from batch to batch. File name left, rating right, below ea
 
 **Compare.** C steps through two photos (this one and the next), three (previous, this one, next),
 and off. `⌥C` and `⌥⇧C` give three and four. Zoom and pan are linked. The current pane has the gray
-plate behind its name. A batch with one photo says that there is nothing to compare. The filmstrip
+plate behind its name. At fit the photos stand close together in the middle. A batch with one photo says that there is nothing to compare. The filmstrip
 stays.
 
 **Inspector.** File name, histogram, then rows in groups. The histogram shows brightness like a
@@ -176,16 +180,17 @@ answer can be changed later. A folder that was opened before does not ask.
 time, then its photos. The arrows move without a visit to the batch, Return opens it, and the rating
 keys do nothing here. `⌘L` asks for a batch number from any view.
 
-**Dialogs.** The title at the top left, the buttons at the bottom right, the default button last.
+**Dialogs.** A dialog stands below the toolbar. The title at the top left, the buttons at the bottom right, the default button last.
 Return presses the default button and Escape cancels. A dialog that is taller than the window
 scrolls its content, never its buttons. The photo behind it stays visible but darker.
 
 **Finish.** The same frame for each step:
 
-1. *Finish*: a table with the photos to keep and the others. "Undo Last Finish" is at the left of
+1. *Finish*: a table with the photos to keep and the others. In Stars mode a pick alone is not a
+   keep, so an amber line gives the number of picked photos that are not kept. "Undo Last Finish" is at the left of
    the buttons when there is one.
 2. *Choose what happens to the photos*: two menus, one for each group.
-3. *Check before you finish*: what moves, how many files, and where. Then the warnings and the
+3. *Check before you finish*: how many photos and other files move, and where. Then the warnings and the
    files, each in a list that scrolls.
 4. *Finishing*: a progress bar with the number of files, and Stop.
 5. *Finished*: what was done, what was not started, and each file that failed with its reason. "Undo
@@ -198,7 +203,8 @@ press it. The user types DELETE first, if that setting is on.
 alone.
 
 **Settings.** Five tabs with icons, then form rows: the label at the right edge of the left column,
-the control in the right column. A change applies at once, so the only button is Done.
+the control in the right column. The window behind is not dimmed while the user moves "Gray behind
+the photo", so the result is visible. A change applies at once, so the only button is Done.
 
 **Shortcuts.** Two columns, grouped by task, with key caps.
 

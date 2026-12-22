@@ -52,8 +52,16 @@ impl CullScreen {
                 draw_histogram(panel, histogram, self.histogram_rgb);
                 panel.add_space(4.0);
             }
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(panel, |panel| {
+            // The bar shows that there are more rows below.
+            panel.spacing_mut().scroll.dormant_handle_opacity = 0.5;
+            // The bar stands in the margin, beside the values.
+            let rows = panel.available_rect_before_wrap();
+            let mut panel = panel.new_child(egui::UiBuilder::new().max_rect(rows.with_max_x(rows.right() + 12.0)));
+            theme::fade_scrolled_text(&mut panel);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut panel, |panel| {
+                panel.set_max_width(rows.width());
                 panel.spacing_mut().item_spacing.y = 6.0;
+                panel.spacing_mut().interact_size.y = 18.0;
                 let mut first = true;
                 for group in GROUPS {
                     let rows: Vec<(InfoFieldJson, String)> = group
@@ -88,7 +96,7 @@ impl CullScreen {
 /// pushes the panel wider.
 fn info_row(panel: &mut Ui, label: &str, value: &str) {
     panel.horizontal(|row| {
-        row.set_min_height(18.0);
+        row.spacing_mut().interact_size.y = 18.0;
         row.label(theme::secondary(label));
         row.with_layout(Layout::right_to_left(Align::Center), |cell| {
             cell.add(Label::new(theme::note(value, theme::TEXT)).truncate());
@@ -138,9 +146,9 @@ fn info_value(field: InfoFieldJson, photo: &PhotoVm, model: &Model) -> Option<St
         }
         InfoFieldJson::Rating => Some(rating_summary(&photo.rating, model.settings())),
         InfoFieldJson::Batch => {
-            let batches = model.batches().len();
+            let (batch, batches) = crate::cull::place_in_shoot(model);
             let (position, size) = crate::cull::place_in_batch(model);
-            Some(format!("{} of {batches} · photo {position} of {size}", model.current_batch_index() + 1))
+            Some(format!("{batch} of {batches} · photo {position} of {size}"))
         }
         InfoFieldJson::Histogram => None,
     }
@@ -173,15 +181,15 @@ fn shutter_time(seconds: f32) -> String {
     }
 }
 
-/// The exposure as a camera's own playback screen writes it: `1/1600  f/2.8  ISO 3200`.
-pub(crate) fn exposure_line(photo: &PhotoVm) -> String {
+/// The exposure as a camera's own playback screen writes it: `1/1600  f/2.8  ISO 3200`. The next
+/// lines are for less room: they leave out the aperture first, then the ISO.
+pub(crate) fn exposure_lines(photo: &PhotoVm) -> [String; 3] {
     let meta = &photo.meta;
-    let parts = [
-        meta.exposure_time_s.map(|seconds| format!("{} s", shutter_time(seconds))),
-        meta.f_number.map(|f_number| format!("f/{f_number:.1}")),
-        meta.iso.map(|iso| format!("ISO {iso}")),
-    ];
-    parts.into_iter().flatten().collect::<Vec<_>>().join("   ")
+    let shutter = meta.exposure_time_s.map(|seconds| format!("{} s", shutter_time(seconds)));
+    let aperture = meta.f_number.map(|f_number| format!("f/{f_number:.1}"));
+    let iso = meta.iso.map(|iso| format!("ISO {iso}"));
+    let line = |parts: &[&Option<String>]| parts.iter().filter_map(|part| part.as_deref()).collect::<Vec<_>>().join("   ");
+    [line(&[&shutter, &aperture, &iso]), line(&[&shutter, &iso]), line(&[&shutter])]
 }
 
 /// The capture time as the camera's clock read it: the local wall time, with hundredths when

@@ -25,7 +25,7 @@ use crate::batches::{GoToBatch, Overview};
 use crate::finish_sheet::FinishSheet;
 use crate::first_open::FirstOpen;
 use crate::input::{chord_from_event, repeatable};
-use crate::marks::{self, marks, rating_summary, tier_line};
+use crate::marks::{self, Picks, marks, rating_summary, tier_line};
 use crate::menu::{MenuAction, recent_detail, twin_place};
 use crate::open_path::OpenPath;
 use crate::photos::{Textures, file_name_of};
@@ -73,6 +73,7 @@ pub struct WindowChrome {
     pub title_inset: Option<f32>,
 }
 
+pub(crate) const TOOLBAR_HEIGHT: f32 = 52.0;
 const STATUS_HEIGHT: f32 = 28.0;
 
 pub struct CullScreen {
@@ -81,7 +82,7 @@ pub struct CullScreen {
     pub(crate) zoom: f32,
     /// The pan while zoomed in; the pane centres the photo at rest.
     pub(crate) pan: Vec2,
-    /// Z asked for 100% at the pane's centre; the loupe knows the fit, so it applies it.
+    /// Z asked for 100% at the focus point (or the centre, when the file names none); the loupe knows the fit, so it applies it.
     pub(crate) zoom_to_native: bool,
     /// The zoom that is 100% for the photo in the loupe, once its size is known.
     pub(crate) native: Option<f32>,
@@ -548,7 +549,7 @@ impl CullScreen {
         let mut new_mode = None;
         let mut new_view = None;
 
-        let height = if self.chrome.title_inset.is_some() { 52.0 } else { 48.0 };
+        let height = if self.chrome.title_inset.is_some() { TOOLBAR_HEIGHT } else { 48.0 };
         let frame = egui::Frame::new().fill(theme::FIELD);
         egui::Panel::top("toolbar").exact_size(height).resizable(false).show_separator_line(false).frame(frame).show(ui, |bar| {
             let area = bar.max_rect();
@@ -612,15 +613,17 @@ impl CullScreen {
                     run = Some(("file.open", None));
                 }
                 row.add_space(6.0);
+                let (mut number, count) = place_in_shoot(model);
                 // In the overview the arrows move the selection, so the toolbar tells about that batch.
-                let index = if self.view == ScreenView::Batches { self.overview.selected } else { model.current_batch_index() };
-                let count = model.batches().len();
-                if theme::icon_button(row, icon::PREVIOUS, "Previous batch", key(model, "batch.previous", None).as_deref(), None, ready && index > 0)
+                if self.view == ScreenView::Batches {
+                    number = self.overview.selected + 1;
+                }
+                if theme::icon_button(row, icon::PREVIOUS, "Previous batch", key(model, "batch.previous", None).as_deref(), None, ready && number > 1)
                     .clicked()
                 {
                     run = Some(("batch.previous", None));
                 }
-                if theme::icon_button(row, icon::NEXT, "Next batch", key(model, "batch.next", None).as_deref(), None, ready && index + 1 < count)
+                if theme::icon_button(row, icon::NEXT, "Next batch", key(model, "batch.next", None).as_deref(), None, ready && number < count)
                     .clicked()
                 {
                     run = Some(("batch.next", None));
@@ -638,7 +641,7 @@ impl CullScreen {
                     let batch = if model.phase() == Phase::Loading {
                         "Reading folder…".to_string()
                     } else {
-                        format!("Batch {} of {}", (index + 1).min(count), theme::number(count))
+                        format!("Batch {} of {}", theme::number(number), theme::number(count))
                     };
                     title.add(line(theme::secondary(batch)));
                 });
@@ -657,7 +660,7 @@ impl CullScreen {
 
     /// One line about the current photo, always in the same place: the file and its exposure on
     /// the left, the rating in the middle, zoom, position and the shoot's counts on the right.
-    /// A narrow window drops the exposure first, then the counts.
+    /// A narrow window drops the counts first, then the exposure from its least needed part.
     fn status_line(&mut self, ui: &mut Ui, model: &Model, images: &FrameImages<'_>) {
         let frame = egui::Frame::new().fill(theme::FIELD);
         egui::Panel::bottom("status").exact_size(STATUS_HEIGHT).resizable(false).show_separator_line(false).frame(frame).show(ui, |bar| {
@@ -690,7 +693,9 @@ impl CullScreen {
                     slot.spacing_mut().slider_width = 112.0;
                     // Gray: nothing in the cull view is blue.
                     slot.visuals_mut().selection.bg_fill = theme::FAINT;
+                    slot.visuals_mut().widgets.inactive.fg_stroke = egui::Stroke::NONE;
                     let slider = slot.add(egui::Slider::new(&mut self.grid_size, 140.0..=480.0).show_value(false));
+                    theme::paint_knob(slot, &slider, (self.grid_size - 140.0) / (480.0 - 140.0));
                     slider.widget_info(|| WidgetInfo::labeled(Role::Slider, true, "Size of the grid photos"));
                 });
                 right -= 140.0;
@@ -726,35 +731,37 @@ impl CullScreen {
                 }
             }
             if self.hud_visible && model.phase() == Phase::Culling {
-                place(bar, &tier_line(&model.counts_by_tier()), theme::SECONDARY, "counts");
+                place(bar, &shoot_counts(model), theme::SECONDARY, "counts");
             }
 
             // The left, in what the middle leaves.
             let mut left = area.left();
-            for (text, color, id) in
-                [(file_name_of(&photo.meta.rel_path), theme::TEXT, "file"), (inspector::exposure_line(photo), theme::SECONDARY, "exposure")]
-            {
+            let exposure = inspector::exposure_lines(photo).into_iter().map(|line| (line, theme::SECONDARY, "exposure"));
+            let mut drawn = "";
+            for (text, color, id) in std::iter::once((file_name_of(&photo.meta.rel_path), theme::TEXT, "file")).chain(exposure) {
                 let galley = bar.painter().layout_no_wrap(text.clone(), theme::regular(theme::BODY), color);
                 let rect = Rect::from_min_size(pos2(left, y - galley.size().y / 2.0), galley.size());
-                if text.is_empty() || rect.right() > middle.left() {
-                    break;
+                if text.is_empty() || drawn == id || rect.right() > middle.left() {
+                    continue;
                 }
                 bar.painter().galley(rect.min, galley, color);
                 name_text(bar, rect, id, &text);
                 left = rect.right() + 20.0;
+                drawn = id;
             }
         });
     }
 
     /// The status line of the overview: how far the shoot is.
     fn overview_status(&self, bar: &Ui, area: Rect, model: &Model) {
-        let opened = model.batches().iter().filter(|batch| batch.visited).count();
-        let left = format!("{} of {} opened", theme::number(opened), theme::plural(model.batches().len(), "batch"));
+        let shown = crate::batches::shown_batches(model);
+        let opened = shown.iter().filter_map(|index| model.batches().get(*index)).filter(|batch| batch.visited).count();
+        let left = format!("{} of {} opened", theme::number(opened), theme::plural(shown.len(), "batch"));
         let font = theme::regular(theme::BODY);
         let rect = bar.painter().text(area.left_center(), Align2::LEFT_CENTER, &left, font.clone(), theme::TEXT);
         name_text(bar, rect, "opened", &left);
         if self.hud_visible {
-            let counts = tier_line(&model.counts_by_tier());
+            let counts = shoot_counts(model);
             let rect = bar.painter().text(area.right_center(), Align2::RIGHT_CENTER, &counts, font, theme::SECONDARY);
             name_text(bar, rect, "counts", &counts);
         }
@@ -770,7 +777,7 @@ impl CullScreen {
         self.overview.covers.clear();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::FIELD)).show(ui, |panel| {
             let area = panel.max_rect();
-            self.title_band(panel, Rect::from_min_size(area.min, vec2(area.width(), 52.0)));
+            self.title_band(panel, Rect::from_min_size(area.min, vec2(area.width(), TOOLBAR_HEIGHT)));
             let recents = model.recents();
             let width = 420.0f32.min(area.width() - 48.0);
             let list = recents.len() as f32 * RECENT_ROW;
@@ -857,7 +864,7 @@ impl CullScreen {
         }
         let Some((unrated, number)) = model.current_batch().map(|batch| {
             let unrated = batch.photo_ids.iter().filter(|id| model.photo(**id).is_some_and(|photo| photo.rating.is_neutral())).count();
-            (unrated, batch.index + 1)
+            (unrated, place_in_shoot(model).0)
         }) else {
             self.reject_dialog = false;
             return;
@@ -925,6 +932,20 @@ pub(crate) fn place_in_batch(model: &Model) -> (usize, usize) {
     let present = |ids: &[PhotoId]| ids.iter().filter(|id| model.photo(**id).is_some()).count();
     let before = batch.photo_ids.get(..=model.current_photo_index()).unwrap_or(&batch.photo_ids);
     (present(before), present(&batch.photo_ids))
+}
+
+/// How many photos are kept, under a keep, rejected and unrated.
+fn shoot_counts(model: &Model) -> String {
+    let settings = model.settings();
+    tier_line(&model.counts_by_tier(), Picks::of(model.photos().iter().map(|photo| &photo.rating), settings), settings)
+}
+
+/// The current batch's number in the shoot, and how many there are. A batch that Finish emptied
+/// does not count.
+pub(crate) fn place_in_shoot(model: &Model) -> (usize, usize) {
+    let shown = crate::batches::shown_batches(model);
+    let number = shown.iter().position(|index| *index == model.current_batch_index()).map_or(0, |position| position + 1);
+    (number, shown.len())
 }
 
 /// The message stays until the user closes it. Success clears it in the engine on the next

@@ -7,7 +7,7 @@ use firstcut_types::{BatchingMode, PhotoId};
 use serde_json::json;
 
 use crate::FrameImages;
-use crate::cull::{CullScreen, ScreenView};
+use crate::cull::{CullScreen, ScreenView, place_in_shoot};
 use crate::inspector::clock_time;
 use crate::theme::{self, Emphasis};
 
@@ -17,9 +17,18 @@ const COVER: f32 = 168.0;
 /// Two lines below the cover: the batch and its time, then its photos.
 const CAPTION: f32 = 38.0;
 
+/// The positions in the shoot of the batches the user can see, in order. Finish can move every
+/// photo of a batch away; such a batch has no number, except while it is the current one.
+pub(crate) fn shown_batches(model: &Model) -> Vec<usize> {
+    let current = model.current_batch_index();
+    let has_photo = |index: usize, ids: &[PhotoId]| index == current || ids.iter().any(|id| model.photo(*id).is_some());
+    model.batches().iter().enumerate().filter(|(index, batch)| has_photo(*index, &batch.photo_ids)).map(|(index, _)| index).collect()
+}
+
 /// The overview's own state. Its selection moves without entering a batch: entering marks the
 /// batch as seen, and a look at the list must not do that.
 pub(crate) struct Overview {
+    /// A place in [`shown_batches`], not a position in the shoot.
     pub(crate) selected: usize,
     followed: Option<usize>,
     /// The view to go back to when a batch is chosen.
@@ -47,17 +56,17 @@ impl GoToBatch {
         *self = Self { visible: true, ..Self::default() };
     }
 
-    /// Shows the dialog. Returns the position of the batch the user asked for.
+    /// Shows the dialog. Returns the place in [`shown_batches`] the user asked for.
     pub(crate) fn show(&mut self, ctx: &egui::Context, model: &Model) -> Option<usize> {
         if !self.visible {
             return None;
         }
-        let count = model.batches().len();
+        let (current, count) = place_in_shoot(model);
         let typed = self.text.trim();
         let wanted = typed.parse::<usize>().ok().filter(|number| (1..=count).contains(number));
         let wrong = !typed.is_empty() && wanted.is_none();
         let (go, cancel) = theme::dialog(ctx, "go-to-batch", 320.0, "Go to batch", |ui| {
-            let edit = theme::text_field(ui, "Batch number", &mut self.text, &(model.current_batch_index() + 1).to_string(), 96.0);
+            let edit = theme::text_field(ui, "Batch number", &mut self.text, &current.to_string(), 96.0);
             if !self.focused {
                 edit.request_focus();
                 self.focused = true;
@@ -95,14 +104,14 @@ impl CullScreen {
             return;
         }
         let back = if self.view == ScreenView::Grid { ScreenView::Grid } else { ScreenView::Loupe };
-        self.overview = Overview { selected: model.current_batch_index(), back, ..Overview::default() };
+        self.overview = Overview { selected: place_in_shoot(model).0.saturating_sub(1), back, ..Overview::default() };
         self.set_view(ScreenView::Batches);
     }
 
     /// The overview's meaning of a command, or false when the command keeps its own. The photo
     /// keys must not change a photo that is not on screen.
     pub(crate) fn overview_command(&mut self, model: &Model, command: &str) -> bool {
-        let last = model.batches().len().saturating_sub(1);
+        let last = shown_batches(model).len().saturating_sub(1);
         match command {
             "photo.next" | "batch.next" => self.overview.selected = (self.overview.selected + 1).min(last),
             "photo.previous" | "batch.previous" => self.overview.selected = self.overview.selected.saturating_sub(1),
@@ -111,7 +120,9 @@ impl CullScreen {
         true
     }
 
-    pub(crate) fn enter_batch(&mut self, model: &mut Model, index: usize) {
+    /// Opens the batch at a place in [`shown_batches`].
+    pub(crate) fn enter_batch(&mut self, model: &mut Model, place: usize) {
+        let Some(index) = shown_batches(model).get(place).copied() else { return };
         let _ = dispatch(model, "batch.goto", &json!({ "index": index }));
         if self.view == ScreenView::Batches {
             self.set_view(self.overview.back);
@@ -119,7 +130,8 @@ impl CullScreen {
     }
 
     pub(crate) fn batches(&mut self, ui: &mut Ui, model: &mut Model, images: &FrameImages<'_>) {
-        let count = model.batches().len();
+        let shown = shown_batches(model);
+        let count = shown.len();
         let plays = model.settings().batching_mode == BatchingMode::Plays;
         let open = !self.dialog_open(model) && !egui::Popup::is_any_open(ui.ctx());
         let mut chosen = None;
@@ -165,7 +177,7 @@ impl CullScreen {
                 for index in (first * columns)..(last * columns).min(count) {
                     let at = vec2((index % columns) as f32 * (width + GAP) + GAP, (index / columns) as f32 * pitch + GAP);
                     let place = Rect::from_min_size(origin + at, vec2(width, height));
-                    let Some(cell) = BatchCell::of(model, index, plays) else { continue };
+                    let Some(cell) = shown.get(index).and_then(|batch| BatchCell::of(model, *batch, index + 1, plays)) else { continue };
                     covers.extend(cell.cover);
                     if self.batch_cell(sheet, &cell, place, images, index == selected).clicked() {
                         chosen = Some(index);
@@ -229,7 +241,7 @@ struct BatchCell {
 }
 
 impl BatchCell {
-    fn of(model: &Model, index: usize, plays: bool) -> Option<Self> {
+    fn of(model: &Model, index: usize, number: usize, plays: bool) -> Option<Self> {
         let batch = model.batches().get(index)?;
         let mut present = batch.photo_ids.iter().filter_map(|id| model.photo(*id));
         let first = present.next();
@@ -237,7 +249,7 @@ impl BatchCell {
         let rated = model.rated_in_batch(index);
         let photos = theme::plural(count, "photo");
         Some(Self {
-            number: index + 1,
+            number,
             cover: first.map(|photo| photo.meta.id),
             time: first
                 .and_then(|photo| photo.meta.capture_time.as_ref())

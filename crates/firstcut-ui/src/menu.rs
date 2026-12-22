@@ -297,7 +297,7 @@ fn entries(ui: &mut Ui, list: &[MenuEntry]) -> Option<MenuAction> {
                 let color = if item.enabled { theme::TEXT } else { theme::FAINT };
                 if item.checked == Some(true) {
                     let at = rect.left_center() + vec2(12.0, 0.0);
-                    ui.painter().text(at, Align2::CENTER_CENTER, icon::CHECK, theme::icon_font(13.0), color);
+                    theme::paint_icon(ui.painter(), at, icon::CHECK, 13.0, color);
                 }
                 ui.painter().text(rect.left_center() + vec2(CHECK_COLUMN, 0.0), Align2::LEFT_CENTER, &item.title, font.clone(), color);
                 let hint = if item.enabled && !response.hovered() { theme::SECONDARY } else { color };

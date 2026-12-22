@@ -53,14 +53,14 @@ pub(crate) const GROUPS: &[Group] = &[
                 ],
             ),
             row("Clear the stars", &[("rate.stars", Some(0))]),
-            row("Pick, in Stars mode", &[("flag.pick", None)]),
-            row("Keep or not keep, in Keep mode", &[("keep.toggle", None)]),
+            row("Pick", &[("flag.pick", None)]),
+            row("Keep, or remove the keep", &[("keep.toggle", None)]),
             row("Keep", &[("keep.set", None)]),
             row("Not keep", &[("keep.unset", None)]),
             row("Reject", &[("flag.reject", None)]),
             row("Remove the pick or reject", &[("flag.clear", None)]),
-            row("Pick on or off", &[("flag.toggle", None)]),
-            row("Reject the unrated photos in the batch", &[("batch.reject", None)]),
+            row("Pick, or remove the pick", &[("flag.toggle", None)]),
+            row("Reject whole batch", &[("batch.reject", None)]),
             row(
                 "Red, yellow, green or blue label",
                 &[("label.set", Some(6)), ("label.set", Some(7)), ("label.set", Some(8)), ("label.set", Some(9))],
@@ -127,7 +127,7 @@ pub(crate) fn sheet(ctx: &egui::Context, model: &Model) -> bool {
         let gap = 32.0;
         // Room on the right for the scroll bar of a small window.
         let column = (ui.available_width() - gap - 16.0) / 2.0;
-        let height = (ctx.content_rect().height() - 190.0).max(160.0);
+        let height = (ctx.content_rect().height() - 218.0).max(160.0);
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(height).show(ui, |ui| {
             let top = ui.cursor().min;
             let mut bottom = top.y;
@@ -158,11 +158,13 @@ fn group_rows(ui: &mut egui::Ui, model: &Model, group: &Group, width: f32) {
     ui.add_space(8.0);
     ui.label(theme::strong(group.title));
     ui.add_space(4.0);
+    // Only the keys that work now: P picks in Stars mode and keeps in Keep mode.
+    let mode = model.settings().rating_mode;
     for row in group.rows {
         let mut chords = Vec::new();
         for (command, argument) in row.keys {
-            for chord in model.keymap().chords_for(command, *argument) {
-                let text = theme::chord_text(ui.ctx(), &chord);
+            for binding in model.keymap().bindings.iter().filter(|binding| binding.is_command(command, *argument) && binding.applies(mode)) {
+                let text = theme::chord_text(ui.ctx(), &binding.chord());
                 if !chords.contains(&text) {
                     chords.push(text);
                 }

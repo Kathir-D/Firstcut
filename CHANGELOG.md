@@ -50,9 +50,14 @@ sweep (§4.5) is enforced across the workspace.
 - Finish moves the files off the window thread, with progress and a Stop button. The whole run is
   logged before the first file moves, so a run that was stopped or killed can still be undone, and
   the summary screen offers Undo Last Finish after a relaunch.
+- After a Finish, the arrows and the batch steps pass over the photos and batches that left the
+  folder, and the batch count shows only the ones that are here.
+- The counts and the Finish sheet name the picked photos that Finish does not keep, and the check
+  tells photos, paired files and `.xmp` files apart.
 - The Info panel shows the fields chosen in Settings, histogram first. A Debug HUD shows
   frame times, the decode queue, the cache and memory. Cells show ratings as Finish reads
-  them and mark rejects. Z and a trackpad pinch zoom to 1:1.
+  them and mark rejects. Z zooms to 1:1 at the camera's focus point, and a trackpad pinch at the
+  pointer. The clipping overlay marks each clipped screen pixel.
 - A new look for every screen, by the rules in `docs/ui/design-brief.md`: one type scale, neutral
   grays beside the photo, real icons and stars, and colour only where it means something. On
   macOS the menus are in the system menu bar and the toolbar is the window's title bar. The
