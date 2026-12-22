@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-use firstcut_types::{ColorLabel, RatingMode, Tier};
+use firstcut_types::{BatchingMode, ColorLabel, RatingMode, Tier};
 
 use crate::model::Model;
 
@@ -31,6 +31,13 @@ pub const REGISTRY: &[CommandDef] = &[
         description: "Open a shoot folder",
         params: &[("path", "folder path"), ("sessionDir", "optional: sessions directory override (tests, bench)")],
     },
+    CommandDef { id: "file.close", description: "Save everything and return to Welcome", params: &[] },
+    CommandDef { id: "file.recents", description: "The shoots Welcome and File > Open Recent offer, newest first, as JSON", params: &[] },
+    CommandDef {
+        id: "folder.setUp",
+        description: "Answer the first-open prompt for the open folder",
+        params: &[("batchBy", r#""plays" | "bursts""#), ("rateWith", r#""stars" | "keep""#)],
+    },
     // Navigation
     CommandDef { id: "photo.previous", description: "Cursor one photo back (arrows rule at batch edges)", params: &[] },
     CommandDef { id: "photo.next", description: "Cursor one photo forward (arrows rule at batch edges)", params: &[] },
@@ -47,6 +54,7 @@ pub const REGISTRY: &[CommandDef] = &[
         description: "Jump a whole batch: forward to the next batch's first photo, back to the previous batch's last",
         params: &[("direction", r#""forward" | "back""#)],
     },
+    CommandDef { id: "batch.goto", description: "Go to a batch by its position", params: &[("index", "uint (0 .. batch count)")] },
     // Rating
     CommandDef { id: "rate.stars", description: "Set the current photo's stars (0..=5)", params: &[("stars", "uint 0..=5")] },
     CommandDef {
@@ -73,6 +81,11 @@ pub const REGISTRY: &[CommandDef] = &[
     CommandDef { id: "error.dismiss", description: "Dismiss the error alert", params: &[] },
     // Settings the slice moves
     CommandDef { id: "settings.ratingMode", description: "Stars or Keep/Not-keep", params: &[("mode", r#""stars" | "keep""#)] },
+    CommandDef {
+        id: "settings.batchingMode",
+        description: "Batch by plays or by bursts; the open folder's batches that were not seen are cut again",
+        params: &[("mode", r#""plays" | "bursts""#)],
+    },
     CommandDef { id: "settings.autoAdvance", description: "Auto-advance after every rating change", params: &[("on", "bool")] },
     CommandDef { id: "settings.autoAdvance.toggle", description: "Flip auto-advance for this session", params: &[] },
     CommandDef {
@@ -103,6 +116,7 @@ pub const REGISTRY: &[CommandDef] = &[
     CommandDef { id: "finish.state", description: "The Finish sheet's stage and its data, as JSON", params: &[] },
     // Queries
     CommandDef { id: "engine.state", description: "The cursor, phase, counts and last error, as JSON", params: &[] },
+    CommandDef { id: "engine.batches", description: "Every batch: first file, photo and rated counts, visited, as JSON", params: &[] },
     CommandDef { id: "engine.commands", description: "This list, as JSON", params: &[] },
 ];
 
@@ -137,6 +151,32 @@ fn dispatch_inner(model: &mut Model, id: &str, params: &Value) -> Result<Value, 
             Ok(state(model))
         }
 
+        "file.close" => {
+            model.close_folder()?;
+            Ok(state(model))
+        }
+        "file.recents" => {
+            let shoots: Vec<Value> = model
+                .recents()
+                .iter()
+                .map(|shoot| {
+                    json!({
+                        "path": shoot.folder.display().to_string(),
+                        "name": shoot.name,
+                        "photoCount": shoot.photo_count,
+                        "ratedCount": shoot.rated_count,
+                    })
+                })
+                .collect();
+            Ok(json!({ "recents": shoots }))
+        }
+        "folder.setUp" => {
+            let batching = batching_mode_param(params, "batchBy")?;
+            let rating = rating_mode_param(params, "rateWith")?;
+            model.set_up_folder(batching, rating)?;
+            Ok(state(model))
+        }
+
         "photo.previous" => navigate(model, |m| m.move_photo(-1)),
         "photo.next" => navigate(model, |m| m.move_photo(1)),
         "photo.goto" => {
@@ -150,6 +190,14 @@ fn dispatch_inner(model: &mut Model, id: &str, params: &Value) -> Result<Value, 
         }
         "batch.previous" => navigate(model, |m| m.move_batch(-1)),
         "batch.next" => navigate(model, |m| m.move_batch(1)),
+        "batch.goto" => {
+            let index = uint_param(params, "index")?;
+            let count = model.batches().len();
+            match usize::try_from(index) {
+                Ok(index) if index < count => navigate(model, |m| m.go_to_batch(index)),
+                _ => Err(format!("batch.goto: the shoot has {count} batches")),
+            }
+        }
         "batch.jump" => match string_param(params, "direction")?.as_str() {
             "forward" => navigate(model, |m| m.jump_batch(true)),
             "back" => navigate(model, |m| m.jump_batch(false)),
@@ -203,13 +251,14 @@ fn dispatch_inner(model: &mut Model, id: &str, params: &Value) -> Result<Value, 
         }
 
         "settings.ratingMode" => {
-            let mode = match string_param(params, "mode")?.as_str() {
-                "stars" => RatingMode::Stars,
-                "keep" => RatingMode::KeepNotKeep,
-                other => return Err(format!("settings.ratingMode: mode is stars or keep, not {other:?}")),
-            };
+            let mode = rating_mode_param(params, "mode")?;
             model.set_rating_mode(mode);
             Ok(json!({ "ratingMode": mode.to_db() }))
+        }
+        "settings.batchingMode" => {
+            let mode = batching_mode_param(params, "mode")?;
+            model.set_batching_mode(mode);
+            Ok(json!({ "batchingMode": mode.as_str(), "batchCount": model.batches().len() }))
         }
         "settings.autoAdvance" => {
             model.set_auto_advance(bool_param(params, "on")?);
@@ -300,6 +349,24 @@ fn dispatch_inner(model: &mut Model, id: &str, params: &Value) -> Result<Value, 
         "finish.state" => Ok(json!({ "finish": model.finish_stage().to_json() })),
 
         "engine.state" => Ok(state(model)),
+        "engine.batches" => {
+            let batches: Vec<Value> = model
+                .batches()
+                .iter()
+                .enumerate()
+                .map(|(index, batch)| {
+                    let first = batch.photo_ids.first().and_then(|id| model.photo(*id));
+                    json!({
+                        "index": index,
+                        "photoCount": batch.count(),
+                        "ratedCount": model.rated_in_batch(index),
+                        "visited": batch.visited,
+                        "file": first.map_or("", |photo| photo.meta.rel_path.as_str()),
+                    })
+                })
+                .collect();
+            Ok(json!({ "batches": batches }))
+        }
         "engine.commands" => Ok(json!({ "commands": REGISTRY })),
         unknown => Err(format!("no such command: {unknown:?} (engine.commands lists them)")),
     }
@@ -369,6 +436,10 @@ fn state(model: &Model) -> Value {
     json!({
         "phase": phase_name(model),
         "folderName": model.folder_name(),
+        "folder": model.folder().map(|folder| folder.display().to_string()),
+        "ratingMode": model.settings().rating_mode.to_db(),
+        "batchingMode": model.settings().batching_mode.as_str(),
+        "setupPending": model.setup_pending(),
         "photoCount": model.photos().len(),
         "batchCount": model.batches().len(),
         "currentBatchIndex": model.current_batch_index(),
@@ -445,6 +516,16 @@ fn optional_string_param(params: &Value, name: &str) -> Option<String> {
         Some(Value::String(text)) => Some(text.clone()),
         _ => None,
     }
+}
+
+fn rating_mode_param(params: &Value, name: &str) -> Result<RatingMode, String> {
+    let value = string_param(params, name)?;
+    value.parse().map_err(|()| format!("{name}: stars or keep, not {value:?}"))
+}
+
+fn batching_mode_param(params: &Value, name: &str) -> Result<BatchingMode, String> {
+    let value = string_param(params, name)?;
+    value.parse().map_err(|()| format!("{name}: plays or bursts, not {value:?}"))
 }
 
 fn uint_param(params: &Value, name: &str) -> Result<u64, String> {

@@ -15,11 +15,12 @@ use rusqlite::Connection;
 use super::error::{Result, StoreError};
 
 /// The schema version this build expects.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const V1: &str = include_str!("schema_v1.sql");
 const V2: &str = include_str!("schema_v2.sql");
 const V3: &str = include_str!("schema_v3.sql");
+const V4: &str = include_str!("schema_v4.sql");
 
 /// One forward-only step.
 pub struct Migration {
@@ -28,7 +29,8 @@ pub struct Migration {
 }
 
 /// Every migration, in order. The last entry's version must equal [`SCHEMA_VERSION`].
-pub const MIGRATIONS: &[Migration] = &[Migration { version: 1, sql: V1 }, Migration { version: 2, sql: V2 }, Migration { version: 3, sql: V3 }];
+pub const MIGRATIONS: &[Migration] =
+    &[Migration { version: 1, sql: V1 }, Migration { version: 2, sql: V2 }, Migration { version: 3, sql: V3 }, Migration { version: 4, sql: V4 }];
 
 /// Brings `conn` up to [`SCHEMA_VERSION`]. A no-op when it is already there.
 ///
@@ -182,7 +184,7 @@ mod tests {
             ("file_ops", &["finish_id", "seq", "kind", "src", "dst", "status"]),
             ("cursor", &["batch_id", "photo_id"]),
             ("visited", &["batch_id", "batch_index"]),
-            ("session", &["folder_path", "fingerprint", "rating_mode"]),
+            ("session", &["folder_path", "fingerprint", "rating_mode", "batching_mode", "setup_done"]),
         ];
         for (table, columns) in expected {
             let found = column_names(&conn, table);
@@ -356,5 +358,51 @@ mod tests {
         assert_eq!(group, None);
         let stars: i64 = conn.query_row("SELECT after_stars FROM history", [], |row| row.get(0)).unwrap();
         assert_eq!(stars, 3);
+    }
+
+    /// Version 4 against a folder culled with version 3: every rating, visited batch and cursor
+    /// survives, the folder stays in bursts, and it is not asked about its setup again.
+    #[test]
+    fn version_four_keeps_a_culled_folder_as_it_was() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..3] {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        set_user_version(&conn, 3).unwrap();
+        conn.execute_batch(
+            "INSERT INTO session (id, schema_version, folder_path, folder_name, fingerprint, rating_mode, created_at_ms, updated_at_ms)
+                VALUES (1, 3, '/shoot', 'shoot', 'f', 'keep', 1, 1);
+             INSERT INTO photos (id, rel_path, group_key, file_size, first_seen_at_ms, last_seen_at_ms)
+                VALUES (7, 'a.CR3', 'a', 1, 1, 1), (8, 'b.CR3', 'b', 1, 1, 1);
+             INSERT INTO ratings (photo_id, stars, flag, label, keep, rev, xmp_pending, updated_at_ms)
+                VALUES (7, 5, 1, 'Red', 1, 3, 0, 1), (8, 0, -1, NULL, 0, 1, 1, 1);
+             INSERT INTO batches (id, idx) VALUES (7, 0), (8, 1);
+             INSERT INTO batch_photos (batch_id, photo_id, pos) VALUES (7, 7, 0), (8, 8, 0);
+             INSERT INTO visited (batch_id, batch_index, last_photo_id, at_ms) VALUES (7, 0, 7, 1);
+             INSERT INTO cursor (id, batch_id, photo_id, updated_at_ms) VALUES (1, 7, 7, 1);",
+        )
+        .unwrap();
+        let dump = |conn: &Connection| -> Vec<String> {
+            ["ratings", "batches", "batch_photos", "visited", "cursor"]
+                .iter()
+                .flat_map(|table| {
+                    let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2")).unwrap();
+                    let width = stmt.column_count();
+                    stmt.query_map([], |row| (0..width).map(|i| row.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>())
+                        .unwrap()
+                        .map(|row| format!("{table}: {:?}", row.unwrap()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let before = dump(&conn);
+        assert_eq!(before.len(), 8);
+
+        assert_eq!(migrate(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(dump(&conn), before, "no rating, batch or position changed");
+        let row: (String, String, i64) = conn
+            .query_row("SELECT rating_mode, batching_mode, setup_done FROM session", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap();
+        assert_eq!(row, ("keep".to_string(), "bursts".to_string(), 1));
     }
 }

@@ -13,6 +13,9 @@ sweep (§4.5) is enforced across the workspace.
 
 ### Added and changed in v2
 
+- Batches are plays by default: snap to whistle plus the celebration right after. Bursts are the
+  second mode. Each folder keeps its own mode, and a change leaves the batches you have seen as they
+  are. A folder from an earlier version keeps its bursts and every rating.
 - Native app on macOS, Windows and Linux (D1), with one bundled Inter family so glyphs and
   snapshots match across the three OSes (D10).
 - Burst batching, loupe, grid, 2/3/4-up compare, AF and clipping overlays, histogram, info

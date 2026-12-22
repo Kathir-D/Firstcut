@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use firstcut_types::RatingMode;
+use firstcut_types::{BatchingMode, RatingMode};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value as Json};
 
@@ -57,6 +57,10 @@ fn default_version() -> u64 {
 pub struct GeneralJson {
     #[serde(default = "default_rating_mode")]
     pub rating_mode: RatingModeJson,
+    /// `"plays"` or `"bursts"`. Kept as text so a value from a newer build reads as the default
+    /// instead of failing the file.
+    #[serde(default = "default_batching_mode")]
+    pub batching_mode: String,
     #[serde(default)]
     pub auto_advance: bool,
     #[serde(default = "default_arrow_behavior")]
@@ -81,6 +85,7 @@ impl Default for GeneralJson {
     fn default() -> Self {
         Self {
             rating_mode: RatingModeJson::Stars,
+            batching_mode: default_batching_mode(),
             auto_advance: false,
             arrow_behavior_at_batch_end: ArrowBehaviorJson::ContinueIntoNextBatch,
             entering_batch_behavior: EnteringBatchBehaviorJson::FirstPhoto,
@@ -96,6 +101,10 @@ impl Default for GeneralJson {
 
 fn default_rating_mode() -> RatingModeJson {
     RatingModeJson::Stars
+}
+
+fn default_batching_mode() -> String {
+    BatchingMode::default().as_str().to_string()
 }
 
 fn default_arrow_behavior() -> ArrowBehaviorJson {
@@ -607,6 +616,7 @@ impl AppSettingsJson {
                 RatingModeJson::Stars => RatingMode::Stars,
                 RatingModeJson::Keep => RatingMode::KeepNotKeep,
             },
+            batching_mode: BatchingMode::from_db(&general.batching_mode),
             auto_advance: general.auto_advance,
             arrow_behavior: match general.arrow_behavior_at_batch_end {
                 ArrowBehaviorJson::Stop => ArrowBehavior::Stop,
@@ -632,6 +642,7 @@ impl AppSettingsJson {
             RatingMode::Stars => RatingModeJson::Stars,
             RatingMode::KeepNotKeep => RatingModeJson::Keep,
         };
+        self.general.batching_mode = general.batching_mode.as_str().to_string();
         self.general.auto_advance = general.auto_advance;
         self.general.arrow_behavior_at_batch_end = match general.arrow_behavior {
             ArrowBehavior::Stop => ArrowBehaviorJson::Stop,
@@ -823,6 +834,7 @@ mod tests {
     fn a_full_file_round_trips() {
         let general = GeneralSettings {
             rating_mode: RatingMode::KeepNotKeep,
+            batching_mode: BatchingMode::Bursts,
             keep_stars: 5,
             arrow_behavior: ArrowBehavior::Stop,
             entering_behavior: EnteringBatchBehavior::LastViewed,

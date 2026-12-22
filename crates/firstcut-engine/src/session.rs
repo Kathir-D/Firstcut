@@ -29,11 +29,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use firstcut_batching::batch::visual::VisualSig;
-use firstcut_batching::batch::{Batch, batch_with};
+use firstcut_batching::batch::{Batch, batch_mode};
 use firstcut_catalog::records::{BatchRow, HistoryEntry, PhotoRow, RatingRow, RatingWrite, VisitedRow};
 use firstcut_catalog::{Db, MatchKind, StoreError, records};
 use firstcut_meta::meta::{PhotoMeta, ScanResult, scan_folder};
-use firstcut_types::{BatchId, PhotoId, Rating, RatingMode, Tier};
+use firstcut_types::{BatchId, BatchingMode, PhotoId, Rating, RatingMode, Tier};
 use firstcut_xmp::xmp::writer::{ErrorSink, PendingWrite, XmpWriter};
 use firstcut_xmp::xmp::{XmpMapping, read_sidecar, sidecar_path};
 
@@ -149,7 +149,8 @@ pub struct Swapped {
 
 /// What the session tells the app about (docs/contracts/session-api.md).
 pub trait SessionListener: Send + Sync {
-    /// Only unvisited batches can differ: a batch the user has been in is frozen.
+    /// Only unvisited batches can differ: a batch the user has been in is frozen. Called with the
+    /// session's lock held, so a listener must not call back into the session.
     fn batches_changed(&self, batches: Vec<Batch>);
     /// FSEvents: files were added or removed.
     fn files_changed(&self);
@@ -192,8 +193,11 @@ impl Default for XmpSettings {
 /// re-queues a sidecar: "write sidecars off" has to hold from the first write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSettings {
-    /// `None` keeps the mode the session's database has (tools that have no settings file).
+    /// On open, the starting modes of a folder whose first-open prompt has not been answered; a
+    /// folder that has its own answer keeps it. `None` keeps what the session's database has
+    /// (tools that have no settings file).
     pub rating_mode: Option<RatingMode>,
+    pub batching_mode: Option<BatchingMode>,
     pub keep_stars: u8,
     pub xmp: XmpSettings,
     pub mapping: XmpMapping,
@@ -201,7 +205,13 @@ pub struct SessionSettings {
 
 impl Default for SessionSettings {
     fn default() -> SessionSettings {
-        SessionSettings { rating_mode: None, keep_stars: firstcut_types::KEEP_STARS, xmp: XmpSettings::default(), mapping: XmpMapping::default() }
+        SessionSettings {
+            rating_mode: None,
+            batching_mode: None,
+            keep_stars: firstcut_types::KEEP_STARS,
+            xmp: XmpSettings::default(),
+            mapping: XmpMapping::default(),
+        }
     }
 }
 
@@ -222,6 +232,7 @@ struct State {
     /// One `Change` per rating call, handed out in order so the app can detect a stale one.
     change_seq: u64,
     rating_mode: RatingMode,
+    batching_mode: BatchingMode,
     /// Stars that make a keep in stars mode (4 or 5). Set by the app from Settings on open and on
     /// every change; not persisted, the app's setting is the record.
     keep_stars: u8,
@@ -299,10 +310,17 @@ impl Session {
         settings: &SessionSettings,
     ) -> Result<Session> {
         let db = Db::open_in(sessions_dir, folder)?;
-        if let Some(mode) = settings.rating_mode
-            && db.rating_mode()? != mode
-        {
-            db.set_rating_mode(mode)?;
+        if !db.setup_done()? {
+            if let Some(mode) = settings.rating_mode
+                && db.rating_mode()? != mode
+            {
+                db.set_rating_mode(mode)?;
+            }
+            if let Some(mode) = settings.batching_mode
+                && db.batching_mode()? != mode
+            {
+                db.set_batching_mode(mode)?;
+            }
         }
         if let MatchKind::Moved { from } = db.matched() {
             listener.session_moved(from.display().to_string());
@@ -311,6 +329,7 @@ impl Session {
         let writer = Arc::new(XmpWriter::new(Arc::new(ListenerSink(Arc::clone(&listener)))));
         let mut state = State {
             rating_mode: db.rating_mode()?,
+            batching_mode: db.batching_mode()?,
             keep_stars: firstcut_types::clamp_keep_stars(settings.keep_stars),
             db,
             photos: HashMap::new(),
@@ -395,6 +414,52 @@ impl Session {
         Ok(())
     }
 
+    /// How this folder is cut into batches.
+    #[must_use]
+    pub fn batching_mode(&self) -> BatchingMode {
+        self.state().batching_mode
+    }
+
+    /// Switches between plays and bursts and re-cuts the batches the user has not been in.
+    /// Visited batches stay as they are, and no rating is touched.
+    pub fn set_batching_mode(&self, mode: BatchingMode) -> Result<()> {
+        let mut state = self.state();
+        if state.batching_mode == mode {
+            return Ok(());
+        }
+        state.db.set_batching_mode(mode)?;
+        state.batching_mode = mode;
+        if let Some(batches) = state.rebatch() {
+            state.batches = batches;
+        }
+        Ok(())
+    }
+
+    /// Whether this folder has its own answer to the first-open prompt.
+    #[must_use]
+    pub fn setup_done(&self) -> bool {
+        // An unreadable flag must not put a prompt in front of a shoot that was culled before.
+        self.state().db.setup_done().unwrap_or(true)
+    }
+
+    /// Records the answer to the first-open prompt. The batch on screen counts as seen from the
+    /// moment the folder opens, so a different cut has to forget that first: until the prompt is
+    /// answered nothing was culled.
+    pub fn complete_setup(&self, batching: BatchingMode, rating: RatingMode) -> Result<()> {
+        {
+            let state = self.state();
+            if !state.db.setup_done()? && state.batching_mode != batching {
+                records::clear_visited(&state.db)?;
+            }
+        }
+        self.set_batching_mode(batching)?;
+        if self.rating_mode() != rating {
+            self.set_rating_mode(rating)?;
+        }
+        self.state().db.set_setup_done()?;
+        Ok(())
+    }
+
     /// How ratings are spelled in XMP (docs/contracts/session-api.md `XmpMapping`).
     pub fn set_xmp_mapping(&self, mapping: XmpMapping) {
         let changed = {
@@ -417,6 +482,9 @@ impl Session {
             && self.rating_mode() != mode
         {
             self.set_rating_mode(mode)?;
+        }
+        if let Some(mode) = settings.batching_mode {
+            self.set_batching_mode(mode)?;
         }
         self.set_xmp_mapping(settings.mapping.clone());
         self.set_xmp_settings(settings.xmp.clone())
@@ -501,9 +569,9 @@ impl Session {
         if batches == state.batches {
             return;
         }
-        state.batches = batches;
-        drop(state);
-        self.listener.batches_changed(self.state().batches.clone());
+        state.batches = batches.clone();
+        // Told while the lock is held, so the listener hears re-batches in the order they happened.
+        self.listener.batches_changed(batches);
     }
 
     /// How many photos have a visual signature so far.
@@ -745,11 +813,11 @@ impl Session {
         let photos: Vec<PhotoMeta> = state.photos.values().cloned().collect();
         import_new_ratings_from_sidecars(&state.db, &self.folder, &photos, &reconciled.swapped)?;
         state.batches = state.rebatch().unwrap_or_else(|| state.batches.clone());
-        drop(state);
         if !reconciled.moved.is_empty() {
             // A rename moved photos, so the batches that referenced the old ids are stale.
-            self.listener.batches_changed(self.state().batches.clone());
+            self.listener.batches_changed(state.batches.clone());
         }
+        drop(state);
         self.listener.files_changed();
         Ok(scan)
     }
@@ -1013,9 +1081,18 @@ impl State {
         if self.photos.is_empty() {
             return None;
         }
-        let frozen: Vec<Batch> = records::batches(&self.db).ok()?.into_iter().map(batch_from_row).collect();
+        // Only a batch the user has been in is frozen. A photo that left the folder leaves its
+        // batch, and the rest of that batch stays together.
+        let visited = records::visited_batch_ids(&self.db).ok()?;
+        let mut frozen: Vec<Batch> =
+            records::batches(&self.db).ok()?.into_iter().filter(|row| visited.contains(&row.id)).map(batch_from_row).collect();
+        let present: std::collections::HashSet<PhotoId> = self.order.iter().copied().collect();
+        for batch in &mut frozen {
+            batch.photo_ids.retain(|id| present.contains(id));
+        }
+        frozen.retain(|batch| !batch.photo_ids.is_empty());
         let ordered: Vec<&PhotoMeta> = self.order.iter().filter_map(|id| self.photos.get(&id.0)).collect();
-        let outcome = batch_with(&ordered, &self.sigs, &frozen, Default::default());
+        let outcome = batch_mode(&ordered, &self.sigs, &frozen, Default::default(), Default::default(), self.batching_mode);
 
         let rows: Vec<BatchRow> = outcome
             .batches
@@ -1029,7 +1106,17 @@ impl State {
                 photo_ids: batch.photo_ids.iter().map(|id| id.0).collect(),
             })
             .collect();
-        records::replace_unvisited_batches(&self.db, &rows).ok()?;
+        records::replace_batches(&self.db, &rows).ok()?;
+        // A batch is named after its first photo. A visited batch that lost that photo has a new
+        // name, and it is still a batch the user has been in.
+        for batch in &frozen {
+            if let Some(first) = batch.photo_ids.first()
+                && first.0 != batch.id.0
+                && let Some(renamed) = outcome.batches.iter().find(|new| new.photo_ids.contains(first))
+            {
+                records::mark_visited(&self.db, renamed.id.0, i64::from(renamed.index), None).ok()?;
+            }
+        }
         // Read back rather than trusting the outcome: the database is the source of truth, and it
         // is the only thing that knows which batches are frozen.
         Some(records::batches(&self.db).ok()?.into_iter().map(batch_from_row).collect())
@@ -1685,6 +1772,8 @@ mod tests {
         }
         let scan = firstcut_meta::meta::ScanResult { skipped: Vec::new(), photos };
         let session = Session::from_scan(scan, folder.path(), sessions.path(), Arc::new(NoListener)).unwrap();
+        // The tests here are about batches the user walks through, so they want many small ones.
+        session.set_batching_mode(BatchingMode::Bursts).unwrap();
         (sessions, folder, session)
     }
 

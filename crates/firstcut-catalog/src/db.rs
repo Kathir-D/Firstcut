@@ -283,6 +283,28 @@ impl Db {
         Ok(())
     }
 
+    /// How this folder is cut into batches.
+    pub fn batching_mode(&self) -> Result<firstcut_types::BatchingMode> {
+        let mode: String = self.conn().query_row("SELECT batching_mode FROM session WHERE id = 1", [], |row| row.get(0))?;
+        Ok(firstcut_types::BatchingMode::from_db(&mode))
+    }
+
+    pub fn set_batching_mode(&self, mode: firstcut_types::BatchingMode) -> Result<()> {
+        self.conn()
+            .execute("UPDATE session SET batching_mode = ?1, updated_at_ms = ?2 WHERE id = 1", rusqlite::params![mode.as_str(), super::now_ms()])?;
+        Ok(())
+    }
+
+    /// Whether the user has answered the first-open prompt for this folder.
+    pub fn setup_done(&self) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT setup_done FROM session WHERE id = 1", [], |row| row.get::<_, i64>(0))? != 0)
+    }
+
+    pub fn set_setup_done(&self) -> Result<()> {
+        self.conn().execute("UPDATE session SET setup_done = 1 WHERE id = 1", [])?;
+        Ok(())
+    }
+
     pub fn photo_count(&self) -> Result<i64> {
         Ok(self.conn().query_row("SELECT photo_count FROM session WHERE id = 1", [], |row| row.get(0))?)
     }

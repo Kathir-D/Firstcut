@@ -303,27 +303,21 @@ pub fn visited_batch_ids(db: &Db) -> Result<HashSet<u64>> {
     Ok(ids.into_iter().map(i64_to_id).collect())
 }
 
-/// Replaces the unvisited batches with `batches`, leaving visited ones exactly as they are.
+/// Stores `batches` as the shoot's batches. Which batches are visited is a table of its own and
+/// is not touched here.
 ///
-/// This is what `Session::submit_visual_sigs` calls when visual signatures improve the boundaries:
-/// visited batches and every rating attached to a photo are untouched, and only the batches that
-/// can still change are rewritten.
-pub fn replace_unvisited_batches(db: &Db, batches: &[BatchRow]) -> Result<()> {
-    let frozen = visited_batch_ids(db)?;
-
+/// The batcher, not this function, is what keeps a visited batch as it was: it is handed the
+/// visited batches as locks. This function stores exactly what it decided, so every photo stays in
+/// one batch, and a visited batch is renumbered when the batches in front of it change.
+pub fn replace_batches(db: &Db, batches: &[BatchRow]) -> Result<()> {
     let mut conn = db.conn();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-    if frozen.is_empty() {
-        tx.execute("DELETE FROM batches", [])?;
-    } else {
-        let placeholders = frozen.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-        let ids: Vec<i64> = frozen.iter().copied().map(id_to_i64).collect();
-        tx.execute(&format!("DELETE FROM batches WHERE id NOT IN ({placeholders})"), params_from_iter(ids.iter()))?;
-    }
-
+    // `idx` is unique, so the old numbers step aside first. Whatever is still negative at the end
+    // is a batch that no longer exists.
+    tx.execute("UPDATE batches SET idx = -1 - idx", [])?;
     {
-        let mut insert_batch = tx.prepare_cached(
+        let mut upsert_batch = tx.prepare_cached(
             "INSERT INTO batches (id, idx, provisional, first_ordinal, last_ordinal)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (id) DO UPDATE SET
@@ -332,17 +326,11 @@ pub fn replace_unvisited_batches(db: &Db, batches: &[BatchRow]) -> Result<()> {
                 first_ordinal = excluded.first_ordinal,
                 last_ordinal = excluded.last_ordinal",
         )?;
-        let mut insert_member = tx.prepare_cached(
-            "INSERT INTO batch_photos (batch_id, photo_id, pos) VALUES (?1, ?2, ?3)
-             ON CONFLICT (batch_id, photo_id) DO UPDATE SET pos = excluded.pos",
-        )?;
+        let mut insert_member = tx.prepare_cached("INSERT INTO batch_photos (batch_id, photo_id, pos) VALUES (?1, ?2, ?3)")?;
         let mut clear_members = tx.prepare_cached("DELETE FROM batch_photos WHERE batch_id = ?1")?;
 
         for batch in batches {
-            if frozen.contains(&batch.id) {
-                continue;
-            }
-            insert_batch.execute(rusqlite::params![
+            upsert_batch.execute(rusqlite::params![
                 id_to_i64(batch.id),
                 batch.index as i64,
                 batch.provisional as i64,
@@ -355,9 +343,17 @@ pub fn replace_unvisited_batches(db: &Db, batches: &[BatchRow]) -> Result<()> {
             }
         }
     }
+    tx.execute("DELETE FROM batches WHERE idx < 0", [])?;
 
     tx.execute("UPDATE session SET updated_at_ms = ?1 WHERE id = 1", [super::now_ms()])?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Forgets which batches were seen. Only the first-open prompt uses it: until it is answered, the
+/// batch on screen was cut by a default and the user has not culled anything.
+pub fn clear_visited(db: &Db) -> Result<()> {
+    db.conn().execute("DELETE FROM visited", [])?;
     Ok(())
 }
 
@@ -1059,38 +1055,34 @@ mod tests {
         assert!(last_undoable(&shoot.db).unwrap().is_none());
     }
 
+    /// Fewer batches in front of a visited one move its number. `idx` is unique, so a stale number
+    /// used to make the whole re-batch fail.
     #[test]
-    fn batches_are_replaced_but_visited_ones_are_frozen() {
+    fn a_visited_batch_is_renumbered_with_the_rest_and_stays_visited() {
         let shoot = Shoot::new(6);
-        upsert_photos(&shoot.db, &[photo_row(1, 1), photo_row(2, 2), photo_row(3, 3), photo_row(4, 4), photo_row(5, 5), photo_row(6, 6)]).unwrap();
-        replace_unvisited_batches(&shoot.db, &[batch_row(10, 0, vec![1, 2, 3]), batch_row(20, 1, vec![4, 5, 6])]).unwrap();
-        assert_eq!(batches_count(&shoot.db).unwrap(), 2);
-        assert_eq!(batch(&shoot.db, 20).unwrap().unwrap().photo_ids, vec![4, 5, 6]);
+        upsert_photos(&shoot.db, &(1..=6).map(|id| photo_row(id, id)).collect::<Vec<_>>()).unwrap();
+        let bursts = [batch_row(1, 0, vec![1]), batch_row(2, 1, vec![2]), batch_row(3, 2, vec![3, 4]), batch_row(5, 3, vec![5, 6])];
+        replace_batches(&shoot.db, &bursts).unwrap();
+        mark_visited(&shoot.db, 3, 2, Some(4)).unwrap();
+        write(&shoot.db, 4, Rating::stars(5), Some(5));
 
-        // The user has seen the first batch, and rated inside it.
-        mark_visited(&shoot.db, 10, 0, Some(3)).unwrap();
-        write(&shoot.db, 2, Rating::stars(5), Some(5));
-        let before = batches(&shoot.db).unwrap();
-        assert_eq!(before[0].photo_ids, vec![1, 2, 3]);
-
-        // Visual signatures re-batch the rest, and merge the first one differently.
-        replace_unvisited_batches(&shoot.db, &[batch_row(10, 0, vec![1, 2, 3, 7]), batch_row(30, 1, vec![4, 5, 6])]).unwrap();
-
+        replace_batches(&shoot.db, &[batch_row(1, 0, vec![1, 2]), batch_row(3, 1, vec![3, 4]), batch_row(5, 2, vec![5, 6])]).unwrap();
         let after = batches(&shoot.db).unwrap();
-        assert_eq!(after.len(), 2);
-        assert_eq!(after[0].id, 10);
-        assert_eq!(after[0].photo_ids, vec![1, 2, 3], "a visited batch must not change");
-        assert_eq!(after[1].id, 30, "the unvisited batch is replaced");
-        assert_eq!(ratings(&shoot.db).unwrap()[&2], Rating::stars(5), "ratings follow photos");
-        assert_eq!(visited_batch_ids(&shoot.db).unwrap(), HashSet::from([10]));
+        let shape: Vec<(u64, u32, usize)> = after.iter().map(|b| (b.id, b.index, b.photo_ids.len())).collect();
+        assert_eq!(shape, vec![(1, 0, 2), (3, 1, 2), (5, 2, 2)]);
+        assert_eq!(visited_batch_ids(&shoot.db).unwrap(), HashSet::from([3]));
+        assert_eq!(ratings(&shoot.db).unwrap()[&4], Rating::stars(5), "ratings follow photos");
+
+        clear_visited(&shoot.db).unwrap();
+        assert!(visited_batch_ids(&shoot.db).unwrap().is_empty());
     }
 
     #[test]
     fn replacing_batches_from_scratch_drops_the_old_ones() {
         let shoot = Shoot::new(4);
         upsert_photos(&shoot.db, &[photo_row(1, 1), photo_row(2, 2), photo_row(3, 3), photo_row(4, 4)]).unwrap();
-        replace_unvisited_batches(&shoot.db, &[batch_row(10, 0, vec![1, 2]), batch_row(20, 1, vec![3, 4])]).unwrap();
-        replace_unvisited_batches(&shoot.db, &[batch_row(99, 0, vec![1, 2, 3, 4])]).unwrap();
+        replace_batches(&shoot.db, &[batch_row(10, 0, vec![1, 2]), batch_row(20, 1, vec![3, 4])]).unwrap();
+        replace_batches(&shoot.db, &[batch_row(99, 0, vec![1, 2, 3, 4])]).unwrap();
 
         let after = batches(&shoot.db).unwrap();
         assert_eq!(after.len(), 1);
@@ -1196,7 +1188,7 @@ mod tests {
         {
             let db = Db::open_in(sessions.path(), files.path()).unwrap();
             upsert_photos(&db, &[photo_row(1, 1), photo_row(2, 2), photo_row(3, 3), photo_row(4, 4)]).unwrap();
-            replace_unvisited_batches(&db, &[batch_row(10, 0, vec![1, 2]), batch_row(20, 1, vec![3, 4])]).unwrap();
+            replace_batches(&db, &[batch_row(10, 0, vec![1, 2]), batch_row(20, 1, vec![3, 4])]).unwrap();
             write(&db, 1, Rating::stars(4), Some(4));
             write(&db, 3, Rating::keep(), Some(5));
             push_history(

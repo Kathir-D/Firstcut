@@ -24,6 +24,8 @@ pub struct RecentShoot {
     pub name: String,
     /// Photographs in the last scan.
     pub photo_count: u32,
+    /// Photographs of that scan with a rating: stars, a flag, a label or a keep.
+    pub rated_count: u32,
     /// Unix milliseconds, written whenever the session row is touched.
     pub updated_at_ms: i64,
 }
@@ -63,12 +65,22 @@ pub fn list(sessions_dir: &Path, limit: usize) -> Vec<RecentShoot> {
 /// schema this build does not know. The list only needs columns that have existed since v1.
 fn read_one(path: &Path) -> Option<RecentShoot> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    // A hint beside the name: a database that cannot answer still gets its row.
+    let rated: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM ratings JOIN photos ON photos.id = ratings.photo_id
+              WHERE photos.present = 1 AND (stars > 0 OR flag != 0 OR label IS NOT NULL OR keep != 0)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
     connection
         .query_row("SELECT folder_path, folder_name, photo_count, updated_at_ms FROM session WHERE id = 1", [], |row| {
             Ok(RecentShoot {
                 folder: PathBuf::from(row.get::<_, String>(0)?),
                 name: row.get(1)?,
                 photo_count: u32::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(u32::MAX),
+                rated_count: u32::try_from(rated.max(0)).unwrap_or(u32::MAX),
                 updated_at_ms: row.get(3)?,
             })
         })
@@ -107,6 +119,22 @@ mod tests {
         assert_eq!(shoots[1].name, "FirstShoot");
         assert_eq!(shoots[1].photo_count, 7);
         assert_eq!(shoots[0].folder, std::fs::canonicalize(&second).unwrap_or(second));
+    }
+
+    #[test]
+    fn the_rated_count_is_what_the_user_rated_of_the_photos_still_there() {
+        let (sessions, _root, first, _second) = sessions_with_shoots();
+        let db = Db::open_in(sessions.path(), &first).unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO photos (id, rel_path, group_key, file_size, first_seen_at_ms, last_seen_at_ms, present)
+                    VALUES (1,'a','a',1,1,1,1), (2,'b','b',1,1,1,1), (3,'c','c',1,1,1,1), (4,'d','d',1,1,1,0);
+                 INSERT INTO ratings (photo_id, stars, flag, keep, updated_at_ms)
+                    VALUES (1,4,0,0,1), (2,0,-1,0,1), (3,0,0,0,1), (4,5,0,0,1);",
+            )
+            .unwrap();
+        drop(db);
+        assert_eq!(list(sessions.path(), 8)[0].rated_count, 2, "a cleared rating and a file that is gone do not count");
     }
 
     #[test]

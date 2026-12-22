@@ -14,7 +14,7 @@ use firstcut_batching::batch::visual::VisualSig;
 use firstcut_batching::batch::{Batch, BatchId, batch_id};
 use firstcut_catalog::recents::RecentShoot;
 use firstcut_meta::meta::PhotoMeta;
-use firstcut_types::{ColorLabel, Flag, PhotoId, Rating, RatingMode, Tier};
+use firstcut_types::{BatchingMode, ColorLabel, Flag, PhotoId, Rating, RatingMode, Tier};
 
 use crate::keymap::{KeyChord, Keymap, KeymapStore};
 use crate::session::{Cursor, FinishProgress, Session, SessionListener, SessionSnapshot};
@@ -50,7 +50,10 @@ pub enum EnteringBatchBehavior {
 /// The General half of v1's settings the model reads. Defaults are v1's (SettingsModel.swift).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneralSettings {
+    /// While a folder is open this and `batching_mode` are the folder's own modes. The saved
+    /// defaults for new folders are [`Model::default_modes`].
     pub rating_mode: RatingMode,
+    pub batching_mode: BatchingMode,
     pub auto_advance: bool,
     pub arrow_behavior: ArrowBehavior,
     pub entering_behavior: EnteringBatchBehavior,
@@ -71,6 +74,7 @@ impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             rating_mode: RatingMode::Stars,
+            batching_mode: BatchingMode::Plays,
             auto_advance: false,
             arrow_behavior: ArrowBehavior::ContinueIntoNextBatch,
             entering_behavior: EnteringBatchBehavior::FirstPhoto,
@@ -140,6 +144,10 @@ pub struct Model {
     current_batch_index: usize,
     current_photo_index: usize,
     settings: GeneralSettings,
+    /// Rating and batching mode for a folder that has not been set up: what Settings saves.
+    default_modes: (RatingMode, BatchingMode),
+    /// The open folder's first-open prompt has not been answered.
+    setup_pending: bool,
     /// Set by `toggle_auto_advance`; `None` means the setting applies.
     auto_advance_override: Option<bool>,
     last_error: Option<String>,
@@ -237,6 +245,8 @@ impl Model {
             current_batch_index: 0,
             current_photo_index: 0,
             settings: GeneralSettings::default(),
+            default_modes: (RatingMode::Stars, BatchingMode::Plays),
+            setup_pending: false,
             auto_advance_override: None,
             last_error: None,
             pending_errors: Arc::new(Mutex::new(Vec::new())),
@@ -376,8 +386,14 @@ impl Model {
     /// gets its keep stars re-synced the way `set_keep_stars` does it.
     pub fn attach_settings_store(&mut self, store: crate::settings::SettingsStore) {
         let general = store.general();
+        self.default_modes = (general.rating_mode, general.batching_mode);
+        let folder_modes = (self.settings.rating_mode, self.settings.batching_mode);
         self.settings = general;
         self.settings_store = Some(store);
+        // A folder that is open already and was set up keeps its own modes.
+        if self.session.is_some() && !self.setup_pending {
+            (self.settings.rating_mode, self.settings.batching_mode) = folder_modes;
+        }
         self.apply_session_settings();
     }
 
@@ -580,6 +596,13 @@ impl Model {
     /// Everything Finish considers reviewed.
     pub fn rated_count(&self) -> usize {
         self.photos().iter().filter(|p| is_reviewed(&p.rating)).count()
+    }
+
+    /// How many photos of one batch are rated, for the batch overview.
+    pub fn rated_in_batch(&self, index: usize) -> usize {
+        self.batches
+            .get(index)
+            .map_or(0, |batch| batch.photo_ids.iter().filter(|id| self.photo(**id).is_some_and(|photo| is_reviewed(&photo.rating))).count())
     }
 
     // ---- finish cull (todo.md §9.7) ---------------------------------------------------------
@@ -867,18 +890,48 @@ impl Model {
         }
         self.finish = crate::finish::FinishStage::Hidden;
         if self.phase == Phase::Culling && self.photos.is_empty() {
-            self.close_session();
-            self.session = None;
-            self.phase = Phase::Welcome;
-            self.folder = None;
-            self.folder_name.clear();
-            self.photos.clear();
-            self.photo_index.clear();
-            self.batches.clear();
-            self.current_batch_index = 0;
-            self.current_photo_index = 0;
-            self.refresh_recents();
+            self.leave_folder();
         }
+    }
+
+    /// File → Close Folder: saves everything and returns to Welcome. Finish is never required.
+    /// Reopening the folder resumes on the same batch and photo.
+    pub fn close_folder(&mut self) -> Result<(), String> {
+        if self.is_finish_running() {
+            return Err("Finish is still moving files. Wait for it to end, or stop it, then close the folder.".to_string());
+        }
+        if self.phase == Phase::Welcome {
+            return Err("no folder is open".to_string());
+        }
+        self.leave_folder();
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Back to Welcome. The rating writes and the cursor are flushed first.
+    fn leave_folder(&mut self) {
+        self.close_session();
+        self.session = None;
+        self.clear_shoot();
+        self.refresh_recents();
+    }
+
+    /// Welcome's empty state, whichever way the shoot was left.
+    fn clear_shoot(&mut self) {
+        self.finish = crate::finish::FinishStage::Hidden;
+        self.phase = Phase::Welcome;
+        self.folder = None;
+        self.folder_name.clear();
+        self.photos.clear();
+        self.photo_index.clear();
+        self.batches.clear();
+        self.current_batch_index = 0;
+        self.current_photo_index = 0;
+        self.pending_signatures.clear();
+        self.setup_pending = false;
+        (self.settings.rating_mode, self.settings.batching_mode) = self.default_modes;
+        self.auto_advance_override = None;
+        self.catalog_revision = self.catalog_revision.saturating_add(1);
     }
 
     /// Re-reads the open session's snapshot into the model without another disk pass. The Finish
@@ -951,6 +1004,7 @@ impl Model {
         self.batches = vec![BatchVm { id: batch_id(id), index: 0, photo_ids: vec![id], visited: false, provisional: true }];
         self.current_batch_index = 0;
         self.current_photo_index = 0;
+        (self.settings.rating_mode, self.settings.batching_mode) = self.default_modes;
         self.phase = Phase::Loading;
         self.last_error = None;
         self.catalog_revision = self.catalog_revision.saturating_add(1);
@@ -967,17 +1021,8 @@ impl Model {
     /// The scan failed after the placeholder painted: back to Welcome, with the reason kept.
     pub fn fail_open(&mut self, message: String) {
         self.session = None;
-        self.folder = None;
-        self.folder_name.clear();
-        self.photos.clear();
-        self.photo_index.clear();
-        self.batches.clear();
-        self.current_batch_index = 0;
-        self.current_photo_index = 0;
-        self.pending_signatures.clear();
+        self.clear_shoot();
         self.last_error = Some(message);
-        self.phase = Phase::Welcome;
-        self.catalog_revision = self.catalog_revision.saturating_add(1);
     }
 
     /// A listener the app's scan thread can hand to `Session::open_in`, so re-batches and XMP
@@ -986,34 +1031,82 @@ impl Model {
         Arc::new(SessionForwarder { errors: Arc::clone(&self.pending_errors), batches: Arc::clone(&self.pending_batches), waker: self.waker.clone() })
     }
 
-    /// What the app's settings say the open session must do. The scan thread opens with these,
-    /// and every settings change re-applies them, so the settings file stays the one record.
+    /// What the app's settings say about a session that is about to open. A folder that was set up
+    /// before keeps its own modes; see [`crate::session::SessionSettings`].
     pub fn session_settings(&self) -> crate::session::SessionSettings {
         let metadata = self.metadata_settings();
         crate::session::SessionSettings {
-            rating_mode: Some(self.settings.rating_mode),
+            rating_mode: Some(self.default_modes.0),
+            batching_mode: Some(self.default_modes.1),
             keep_stars: self.settings.keep_stars,
             xmp: metadata.session_xmp(),
             mapping: metadata.xmp_mapping(),
         }
     }
 
-    /// Re-applies [`Model::session_settings`] to the open session. A failure is shown, never
+    /// Brings the open session in line with the settings in force. A failure is shown, never
     /// silent: it means a sidecar could not be queued.
     fn apply_session_settings(&mut self) {
-        let settings = self.session_settings();
-        if let Some(session) = self.session.as_ref()
-            && let Err(err) = session.apply_settings(&settings)
-        {
+        let settings = crate::session::SessionSettings {
+            rating_mode: Some(self.settings.rating_mode),
+            batching_mode: Some(self.settings.batching_mode),
+            ..self.session_settings()
+        };
+        let Some(session) = self.session.clone() else { return };
+        let recut = session.batching_mode() != self.settings.batching_mode;
+        if let Err(err) = session.apply_settings(&settings) {
             self.last_error = Some(err.to_string());
         }
+        if recut {
+            self.adopt_recut();
+        }
+    }
+
+    /// Shows the batches after a change of batching mode; the cursor stays on its photo. A
+    /// re-batch that was queued under the old mode is dropped, or it would undo the change.
+    fn adopt_recut(&mut self) {
+        if let Ok(mut queue) = self.pending_batches.lock() {
+            queue.clear();
+        }
+        self.sync_from_session();
+        self.mark_current_batch_visited();
+        if let Some(batch) = self.current_batch().cloned() {
+            self.push_cursor(&batch);
+        }
+    }
+
+    /// Whether the open folder still needs the answer to "How do you want to cull?".
+    pub fn setup_pending(&self) -> bool {
+        self.phase == Phase::Culling && self.setup_pending
+    }
+
+    /// Answers the first-open prompt for the open folder. The defaults in Settings do not change.
+    pub fn set_up_folder(&mut self, batching: BatchingMode, rating: RatingMode) -> Result<(), String> {
+        let session = self.session.clone().filter(|_| self.can_act()).ok_or("no folder is open")?;
+        let recut = session.batching_mode() != batching;
+        session.complete_setup(batching, rating).map_err(|err| err.to_string())?;
+        self.setup_pending = false;
+        self.settings.rating_mode = rating;
+        self.settings.batching_mode = batching;
+        if recut {
+            self.adopt_recut();
+        }
+        Ok(())
     }
 
     /// Seeds the model from a session (the split point `bench` also uses: scan → model).
     pub fn load_session(&mut self, session: Session) {
-        // A session opened before the settings changed (or by a caller with none) is brought in
-        // line first; with the same settings this writes nothing.
-        let applied = session.apply_settings(&self.session_settings());
+        // A folder that was set up keeps its own modes; a new one starts with the defaults. A
+        // session opened before the settings changed (or by a caller with none) is brought in line
+        // first; with the same settings this writes nothing.
+        self.setup_pending = !session.setup_done();
+        (self.settings.rating_mode, self.settings.batching_mode) =
+            if self.setup_pending { self.default_modes } else { (session.rating_mode(), session.batching_mode()) };
+        let applied = session.apply_settings(&crate::session::SessionSettings {
+            rating_mode: Some(self.settings.rating_mode),
+            batching_mode: Some(self.settings.batching_mode),
+            ..self.session_settings()
+        });
         let snapshot = session.snapshot();
         self.photo_index = snapshot.photos.iter().enumerate().map(|(position, meta)| (meta.id, position)).collect();
         self.photos =
@@ -1024,7 +1117,12 @@ impl Model {
         // Restore the cursor the database kept: the batch it points into, if re-batching has not
         // eaten it, and the photo it pointed at within that batch.
         if let Some(cursor) = snapshot.cursor
-            && let Some(position) = self.batches.iter().position(|b| b.id == cursor.batch)
+            && let Some(position) = self
+                .batches
+                .iter()
+                .position(|b| b.id == cursor.batch && b.photo_ids.contains(&cursor.photo))
+                .or_else(|| self.batches.iter().position(|b| b.photo_ids.contains(&cursor.photo)))
+                .or_else(|| self.batches.iter().position(|b| b.id == cursor.batch))
         {
             self.current_batch_index = position;
             if let Some(within) = self.batches.get(position).and_then(|batch| batch_position_of(batch, cursor.photo)) {
@@ -1185,6 +1283,17 @@ impl Model {
         }
     }
 
+    /// Go to Batch and the batch overview: enters a batch anywhere in the shoot, in one step. The
+    /// photo it lands on follows "Entering a batch", as the batch keys do.
+    pub fn go_to_batch(&mut self, index: usize) {
+        let Some(batch) = self.batches.get(index) else { return };
+        let photo = match self.settings.entering_behavior {
+            EnteringBatchBehavior::FirstPhoto => 0,
+            EnteringBatchBehavior::LastViewed => self.position_of_last_viewed(batch),
+        };
+        self.select_photo(index, photo);
+    }
+
     /// Steps past the current photo whatever the arrows-at-edges setting says. Auto-advance and
     /// ⇧1…⇧5 both exist so you never have to stop mid-burst, and every burst ends at the edge, so
     /// crossing into the next batch is the useful behaviour (app-model.md `advance`).
@@ -1300,7 +1409,17 @@ impl Model {
     /// consistent, and the visible tier is derived at read time (todo.md §6).
     pub fn set_rating_mode(&mut self, mode: RatingMode) {
         self.settings.rating_mode = mode;
+        self.default_modes.0 = mode;
         // Finish plans, split-folder names and the XMP spelling follow the session's mode.
+        self.apply_session_settings();
+        self.persist_settings();
+    }
+
+    /// Settings → General → Batch by: the default for new folders, and a re-cut of the open one.
+    /// Batches the user has been in stay as they are.
+    pub fn set_batching_mode(&mut self, mode: BatchingMode) {
+        self.settings.batching_mode = mode;
+        self.default_modes.1 = mode;
         self.apply_session_settings();
         self.persist_settings();
     }
@@ -1368,6 +1487,14 @@ impl Model {
     /// are honoured exactly as their individual setters would.
     pub fn set_general_settings(&mut self, general: GeneralSettings) {
         let auto_advance_changed = self.settings.auto_advance != general.auto_advance;
+        // Only a mode the user changed becomes the new default: the rest of the page is saved with
+        // the open folder's modes on screen.
+        if self.settings.rating_mode != general.rating_mode {
+            self.default_modes.0 = general.rating_mode;
+        }
+        if self.settings.batching_mode != general.batching_mode {
+            self.default_modes.1 = general.batching_mode;
+        }
         self.settings = general;
         if auto_advance_changed {
             self.auto_advance_override = None;
@@ -1396,8 +1523,10 @@ impl Model {
     /// one. Failures land in `last_error` like every other side effect the window shows; without
     /// a store (tests, `bench`) persistence is a no-op.
     fn persist_settings(&mut self) {
+        let (rating_mode, batching_mode) = self.default_modes;
+        let saved = GeneralSettings { rating_mode, batching_mode, ..self.settings.clone() };
         if let Some(store) = self.settings_store.as_mut()
-            && let Err(err) = store.set_general_from(self.settings.clone())
+            && let Err(err) = store.set_general_from(saved)
         {
             self.last_error = Some(err.to_string());
         }
@@ -2062,6 +2191,165 @@ mod tests {
             std::fs::write(folder.path().join(format!("IMG_{index:04}.CR3")), synthetic(index)).unwrap();
         }
         folder
+    }
+
+    /// `bursts` bursts of three frames, 4 s apart: one play, or that many bursts.
+    fn play_shoot(bursts: u32) -> tempfile::TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        for burst in 0..bursts {
+            for frame in 0..3 {
+                let index = burst * 3 + frame + 1;
+                let bytes = firstcut_meta::meta::cr3::SyntheticCr3::r8()
+                    .at(&format!("2026:08:27 19:54:{:02}", burst * 4))
+                    .subsec(&format!("{:02}", frame * 10))
+                    .build();
+                std::fs::write(folder.path().join(format!("IMG_{index:04}.CR3")), bytes).unwrap();
+            }
+        }
+        folder
+    }
+
+    #[test]
+    fn a_new_folder_asks_once_and_a_reopened_one_keeps_its_own_modes() {
+        let sessions = tempfile::tempdir().unwrap();
+        let file = sessions.path().join("settings.json");
+        let folder = play_shoot(4);
+        let mut model = Model::new();
+        model.attach_settings_store(crate::settings::SettingsStore::at(&file));
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        assert!(model.setup_pending(), "a new folder asks");
+        assert_eq!(model.batches().len(), 1, "plays is the default");
+
+        // The first batch is on screen, so it counts as seen; the answer still cuts it again.
+        model.set_up_folder(BatchingMode::Bursts, RatingMode::KeepNotKeep).unwrap();
+        assert!(!model.setup_pending());
+        assert_eq!(model.batches().len(), 4);
+        assert_eq!(model.current_batch_index(), 0);
+        model.go_to_batch(2);
+        let photo = model.current_photo_id();
+        model.set_keep();
+        model.close_folder().unwrap();
+        assert_eq!((model.phase(), model.photos().len(), model.setup_pending()), (Phase::Welcome, 0, false));
+        assert_eq!(model.settings().rating_mode, RatingMode::Stars, "the answer belongs to the folder, not to Settings");
+
+        // A later launch, with the other defaults saved.
+        let mut later = Model::new();
+        later.attach_settings_store(crate::settings::SettingsStore::at(&file));
+        later.open_folder_in(folder.path(), sessions.path()).unwrap();
+        assert!(!later.setup_pending(), "a reopened folder does not ask");
+        assert_eq!((later.settings().batching_mode, later.settings().rating_mode), (BatchingMode::Bursts, RatingMode::KeepNotKeep));
+        assert_eq!((later.batches().len(), later.current_batch_index(), later.current_photo_id()), (4, 2, photo));
+        assert_eq!(later.rated_count(), 1);
+
+        // Saving something else in Settings must not turn the folder's modes into the defaults.
+        later.set_auto_advance(true);
+        let saved = crate::settings::SettingsStore::at(&file).general();
+        assert_eq!((saved.rating_mode, saved.batching_mode), (RatingMode::Stars, BatchingMode::Plays));
+
+        // Another folder opened straight after starts from the defaults and asks.
+        let other = play_shoot(2);
+        later.open_folder_in(other.path(), sessions.path()).unwrap();
+        assert!(later.setup_pending());
+        assert_eq!((later.settings().batching_mode, later.settings().rating_mode), (BatchingMode::Plays, RatingMode::Stars));
+    }
+
+    #[test]
+    fn a_mode_change_re_cuts_only_unseen_batches_and_keeps_the_cursor_and_ratings() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = play_shoot(6);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.set_up_folder(BatchingMode::Bursts, RatingMode::Stars).unwrap();
+        model.go_to_batch(3);
+        model.move_photo(1);
+        model.rate_stars(5);
+        let photo = model.current_photo_id();
+        let seen: Vec<PhotoId> = model.current_batch().unwrap().photo_ids.clone();
+
+        model.set_batching_mode(BatchingMode::Plays);
+        // Batches 1 and 4 were seen. 2+3 merge between them, and 5+6 merge after.
+        let sizes: Vec<usize> = model.batches().iter().map(BatchVm::count).collect();
+        assert_eq!(sizes, vec![3, 6, 3, 6]);
+        assert_eq!(model.current_photo_id(), photo, "the cursor stays on its photo");
+        assert_eq!(model.current_batch().unwrap().photo_ids, seen, "a seen batch is not cut again");
+        assert_eq!(model.current_photo().unwrap().rating.stars, 5);
+        assert_eq!(model.batches().iter().map(|b| b.index).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+
+        model.set_batching_mode(BatchingMode::Bursts);
+        assert_eq!(model.batches().len(), 6);
+        assert_eq!(model.current_photo_id(), photo);
+        model.close_folder().unwrap();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        assert_eq!((model.batches().len(), model.current_photo_id()), (6, photo));
+    }
+
+    /// The migrated state: culled in bursts before plays existed. Nothing is cut again on open,
+    /// and choosing plays later still leaves the seen batches alone.
+    #[test]
+    fn a_folder_culled_before_plays_stays_in_bursts() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = play_shoot(4);
+        let database = {
+            let mut old = Model::new();
+            old.open_folder_in(folder.path(), sessions.path()).unwrap();
+            old.set_up_folder(BatchingMode::Bursts, RatingMode::Stars).unwrap();
+            old.go_to_batch(1);
+            old.rate_stars(4);
+            old.close_folder().unwrap();
+            std::fs::read_dir(sessions.path()).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "sqlite")).unwrap()
+        };
+        // What the older build left behind: schema 3, without the two columns.
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        conn.execute_batch("ALTER TABLE session DROP COLUMN batching_mode; ALTER TABLE session DROP COLUMN setup_done; PRAGMA user_version = 3;")
+            .unwrap();
+        drop(conn);
+
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        assert!(!model.setup_pending(), "a folder that was culled is not asked again");
+        assert_eq!(model.settings().batching_mode, BatchingMode::Bursts);
+        assert_eq!((model.batches().len(), model.current_batch_index(), model.rated_count()), (4, 1, 1));
+        model.set_batching_mode(BatchingMode::Plays);
+        assert_eq!(model.batches().iter().map(BatchVm::count).collect::<Vec<_>>(), vec![3, 3, 6]);
+        assert_eq!(model.rated_count(), 1);
+    }
+
+    /// A play spans gaps that the burst batcher would cut, so losing one file must not break it.
+    #[test]
+    fn a_seen_play_that_loses_its_first_photo_stays_whole_and_seen() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = play_shoot(3);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.set_up_folder(BatchingMode::Plays, RatingMode::Stars).unwrap();
+        model.set_batching_mode(BatchingMode::Bursts);
+        assert_eq!(model.batches().len(), 1, "the play on screen was seen");
+        std::fs::remove_file(folder.path().join("IMG_0001.CR3")).unwrap();
+        model.rescan_folder().unwrap();
+        assert_eq!(model.batches().iter().map(|b| (b.count(), b.visited)).collect::<Vec<_>>(), vec![(8, true)]);
+    }
+
+    #[test]
+    fn go_to_batch_lands_where_entering_a_batch_does() {
+        let sessions = tempfile::tempdir().unwrap();
+        let folder = play_shoot(5);
+        let mut model = Model::new();
+        model.open_folder_in(folder.path(), sessions.path()).unwrap();
+        model.set_up_folder(BatchingMode::Bursts, RatingMode::Stars).unwrap();
+        model.go_to_batch(3);
+        model.move_photo(2);
+        model.go_to_batch(0);
+        model.go_to_batch(3);
+        assert_eq!((model.current_batch_index(), model.current_photo_index()), (3, 0));
+        model.move_photo(1);
+        model.set_entering_behavior(EnteringBatchBehavior::LastViewed);
+        model.go_to_batch(0);
+        model.go_to_batch(3);
+        assert_eq!((model.current_batch_index(), model.current_photo_index()), (3, 1));
+        model.go_to_batch(99);
+        assert_eq!(model.current_batch_index(), 3, "outside the shoot does nothing");
+        let seen: Vec<bool> = model.batches().iter().map(|b| b.visited).collect();
+        assert_eq!(seen, vec![true, false, false, true, false], "the batches between stay unseen");
     }
 
     /// The saved settings are the record (v1 `AppModel.open`): a shoot opened after a restart
